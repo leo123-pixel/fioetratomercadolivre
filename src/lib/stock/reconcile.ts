@@ -501,6 +501,8 @@ export interface PreviewOptions {
   itemIds?: string[];
   poolKeys?: string[];
   deadline?: number;
+  /** Resultado de loadPools() já lido nesta rodada da automação (evita reler todos os anúncios: egress do banco). */
+  pools?: Pool[];
 }
 
 export interface PreviewResult {
@@ -516,7 +518,7 @@ const timeLeft = (deadline?: number) => (deadline === undefined ? Infinity : dea
 
 export async function runPreview(sql: Sql, opts: PreviewOptions): Promise<PreviewResult> {
   const settings = await getStockSettings(sql);
-  const all = await loadPools(sql);
+  const all = opts.pools ?? (await loadPools(sql));
   let selected = all.filter((p) => p.components || p.compositionError);
   if (opts.itemIds?.length) selected = selected.filter((p) => p.itemIds.some((id) => opts.itemIds!.includes(id)));
   if (opts.poolKeys) selected = selected.filter((p) => opts.poolKeys!.includes(p.key));
@@ -936,9 +938,9 @@ async function updateLocal(sql: Sql, pool: Pool, state: RemoteState, applied: nu
   }
 }
 
-async function runJob(sql: Sql, job: ClaimedJob, deadline?: number): Promise<void> {
+async function runJob(sql: Sql, job: ClaimedJob, deadline?: number, pools?: Pool[]): Promise<void> {
   const settings = await getStockSettings(sql);
-  const all = await loadPools(sql);
+  const all = pools ?? (await loadPools(sql));
   const pool = all.find((p) => p.key === job.poolKey);
   if (!pool) return finishJob(sql, job, { status: "STALE", code: "POOL_NOT_FOUND", message: "Anúncio fora do inventário ou sem vínculo" });
   for (let round = 0; round < 2; round++) {
@@ -1023,8 +1025,11 @@ async function runJob(sql: Sql, job: ClaimedJob, deadline?: number): Promise<voi
   return finishJob(sql, job, { status: "FAILED", code: "VERSION_CONFLICT", message: "Conflito de versão (x-version) persistente: simule novamente" });
 }
 
-/** Processa jobs pendentes (os indicados ou os vencidos), um por vez, dentro do prazo. */
-export async function processStockJobs(sql: Sql, opts: { jobIds?: string[]; deadline?: number } = {}): Promise<number> {
+/**
+ * Processa jobs pendentes (os indicados ou os vencidos), um por vez, dentro do prazo. `pools`: leitura de loadPools()
+ * da mesma rodada da automação, que só passa um job por vez (cada job relê ADS e ML antes de gravar).
+ */
+export async function processStockJobs(sql: Sql, opts: { jobIds?: string[]; deadline?: number; pools?: Pool[] } = {}): Promise<number> {
   await sql.execute(`UPDATE stock_sync_jobs SET status = 'QUEUED', locked_until = NULL, updated_at = now() WHERE status = 'RUNNING' AND locked_until < now()`);
   let processed = 0;
   for (let guard = 0; guard < 500; guard++) {
@@ -1041,7 +1046,7 @@ export async function processStockJobs(sql: Sql, opts: { jobIds?: string[]; dead
     if (!job) break;
     processed++;
     try {
-      await runJob(sql, job, opts.deadline);
+      await runJob(sql, job, opts.deadline, opts.pools);
     } catch (err) {
       const c = classifyError(err);
       logger.error("Falha ao processar job de estoque", { jobId: job.id, code: c.code });
@@ -1081,7 +1086,8 @@ export async function runAutoStockSync(sql: Sql, opts: { deadline?: number; forc
   const owner = randomUUID();
   if (!(await acquireLease(sql, owner, "stock-auto-sync"))) return { ran: false, reason: "Outra execução em andamento" };
   try {
-    let pools = (await loadPools(sql)).filter((p) => p.components && !p.compositionError);
+    const all = await loadPools(sql);
+    let pools = all.filter((p) => p.components && !p.compositionError);
     if (settings.autoSyncScope === "APPROVED_GROUPS") {
       const approved = new Set(
         (await sql.query<{ productId: number }>(`SELECT product_id AS "productId" FROM stock_sync_groups WHERE auto_sync_approved`)).map((r) => r.productId),
@@ -1111,7 +1117,7 @@ export async function runAutoStockSync(sql: Sql, opts: { deadline?: number; forc
       if (!pools.length) return { ran: false, reason: "Todos os estoques já conferidos neste intervalo" };
     }
     pools = pools.slice(0, AUTO_POOLS_PER_TICK);
-    const preview = await runPreview(sql, { requestedBy: "system:auto", mode: "AUTO", poolKeys: pools.map((p) => p.key), deadline: opts.deadline });
+    const preview = await runPreview(sql, { requestedBy: "system:auto", mode: "AUTO", poolKeys: pools.map((p) => p.key), deadline: opts.deadline, pools: all });
     const eligible = preview.proposals.filter((p) => p.status === "PROPOSED").slice(0, settings.maxJobsPerRun);
     const jobIds: string[] = [];
     // Cria e grava uma atualização por vez, só enquanto houver tempo no ciclo. As que não couberem continuam PROPOSED
@@ -1127,7 +1133,7 @@ export async function runAutoStockSync(sql: Sql, opts: { deadline?: number; forc
         );
         if (job) {
           jobIds.push(job.id);
-          await processStockJobs(sql, { jobIds: [job.id], deadline: opts.deadline });
+          await processStockJobs(sql, { jobIds: [job.id], deadline: opts.deadline, pools: all });
         }
       } catch (err) {
         if (!isUniqueViolation(err)) throw err;

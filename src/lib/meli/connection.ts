@@ -2,7 +2,7 @@ import "server-only";
 import { logger } from "../logger";
 import { getStore } from "../store";
 import { getUserMe, MeliApiError, revokeUserGrant } from "./client";
-import { getValidAccessToken, MeliAuthError } from "./tokens";
+import { clearAccessTokenCache, getValidAccessToken, MeliAuthError } from "./tokens";
 
 export type ConnectionState = "connected" | "disconnected" | "reauth_required";
 
@@ -81,6 +81,7 @@ export async function disconnect(): Promise<{ hadConnection: boolean; revokedRem
   }
 
   await store.clearTokens(conn.id);
+  clearAccessTokenCache();
   logger.info("Conta Mercado Livre desconectada", { meliUserId: conn.meliUserId, revokedRemotely });
   return { hadConnection: true, revokedRemotely };
 }

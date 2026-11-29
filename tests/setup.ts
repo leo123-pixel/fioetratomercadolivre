@@ -5,6 +5,7 @@ import { setAdsClockForTesting } from "@/lib/ads/hours";
 import { hashPassword } from "@/lib/auth/admin";
 import { setSchedulerForTesting } from "@/lib/imports/scheduler";
 import { setMeliThrottleForTests } from "@/lib/meli/api";
+import { clearAccessTokenCache } from "@/lib/meli/tokens";
 import { resetRateLimitsForTests } from "@/lib/rate-limit";
 import { resetAlertsForTests } from "@/lib/marketplace/alerts";
 import { setRetrySleepForTesting } from "@/lib/marketplace/errors";
@@ -44,6 +45,7 @@ beforeEach(() => {
   for (const key of Object.keys(process.env)) if (/^(MELI_|ADS_|SUPABASE_)/.test(key)) delete process.env[key];
   for (const [key, value] of Object.entries(TEST_ENV)) process.env[key] = value;
   resetEnvCacheForTests();
+  clearAccessTokenCache();
   resetAdsThrottleForTests();
   // Meio-dia em Campo Grande: dentro do horário da ADS, para os testes não dependerem da hora em que rodam.
   setAdsClockForTesting(() => new Date("2026-11-12T16:00:00Z"));

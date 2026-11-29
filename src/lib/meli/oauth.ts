@@ -5,6 +5,7 @@ import { logger } from "../logger";
 import { getStore } from "../store";
 import type { ConnectionRecord } from "../store/types";
 import { buildAuthorizationUrl, exchangeAuthorizationCode, getUserMe, MeliApiError } from "./client";
+import { clearAccessTokenCache } from "./tokens";
 
 export const STATE_TTL_MS = 10 * 60 * 1000;
 
@@ -109,6 +110,7 @@ export async function handleCallback(
   }
 
   const meliUserId = String(user.id);
+  clearAccessTokenCache();
   const connection = await store.saveAuthorizedConnection({
     meliUserId,
     nickname: user.nickname,
