@@ -2,7 +2,7 @@ import "server-only";
 import { randomUUID } from "node:crypto";
 import { redactString, sanitize } from "../logger";
 import { MELI_API_BASE } from "./client";
-import { getValidAccessToken } from "./tokens";
+import { clearAccessTokenCache, getValidAccessToken } from "./tokens";
 
 /**
  * Cliente HTTP genérico da API do Mercado Livre (somente servidor).
@@ -146,6 +146,8 @@ export async function meliRequest<T = unknown>(path: string, opts: MeliRequestOp
     }
   }
   if (!res.ok) {
+    // Token recusado: a próxima chamada relê a conexão no banco em vez de reusar o token em cache.
+    if (res.status === 401 && opts.auth) clearAccessTokenCache();
     const o = (data ?? {}) as Record<string, unknown>;
     const code = typeof o.error === "string" ? o.error : typeof o.code === "string" ? o.code : null;
     const msg = typeof o.message === "string" ? redactString(o.message).slice(0, 500) : `HTTP ${res.status}`;

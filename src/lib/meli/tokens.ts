@@ -41,6 +41,23 @@ export interface TokenServiceOptions {
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+/**
+ * Cache do token válido nesta instância. Sem ele, cada chamada à API do ML relia meli_connections no banco: em
+ * 29/11/2026 eram ~850 mil leituras e boa parte do egress do Supabase (plano gratuito, 5 GB/mês). Vale no máximo
+ * TOKEN_CACHE_MS e nunca perto da expiração (REFRESH_SKEW_MS); desconexão, reautorização ou um 401 do ML o limpam.
+ */
+export const TOKEN_CACHE_MS = 60 * 1000;
+let tokenCache: { token: ValidAccessToken; expiresAt: number; until: number } | null = null;
+
+export function clearAccessTokenCache(): void {
+  tokenCache = null;
+}
+
+function remember(conn: ConnectionRecord, token: ValidAccessToken): ValidAccessToken {
+  if (conn.accessTokenExpiresAt) tokenCache = { token, expiresAt: conn.accessTokenExpiresAt.getTime(), until: Date.now() + TOKEN_CACHE_MS };
+  return token;
+}
+
 function hasFreshAccessToken(conn: ConnectionRecord, now: Date): boolean {
   return Boolean(conn.accessTokenEnc && conn.accessTokenExpiresAt && conn.accessTokenExpiresAt.getTime() - now.getTime() > REFRESH_SKEW_MS);
 }
@@ -74,10 +91,12 @@ export async function getValidAccessToken(options: TokenServiceOptions = {}): Pr
   const sleep = options.sleep ?? defaultSleep;
   const deadline = Date.now() + (options.maxWaitMs ?? MAX_WAIT_MS);
   const store = getStore();
+  const cached = tokenCache;
+  if (cached && Date.now() < cached.until && cached.expiresAt - now().getTime() > REFRESH_SKEW_MS) return cached.token;
 
   for (;;) {
     const conn = assertUsable(await store.getCurrentConnection());
-    if (hasFreshAccessToken(conn, now())) return toValid(conn);
+    if (hasFreshAccessToken(conn, now())) return remember(conn, toValid(conn));
 
     const lockId = randomToken(16);
     const acquired = await store.tryAcquireRefreshLock(conn.id, lockId, new Date(now().getTime() + REFRESH_LOCK_TTL_MS), now());
@@ -92,6 +111,7 @@ export async function getValidAccessToken(options: TokenServiceOptions = {}): Pr
 
 async function refreshWithLock(connectionId: string, lockId: string, now: () => Date): Promise<ValidAccessToken> {
   const store = getStore();
+  clearAccessTokenCache();
   const conn = assertUsable(await store.getConnectionById(connectionId));
 
   // Dupla checagem: outra instância pode ter renovado entre a leitura e a obtenção do lease.

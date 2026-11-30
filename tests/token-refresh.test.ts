@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { CryptoContext, decryptSecret } from "@/lib/crypto";
-import { getValidAccessToken, MeliAuthError } from "@/lib/meli/tokens";
+import { meliRequest } from "@/lib/meli/api";
+import { clearAccessTokenCache, getValidAccessToken, MeliAuthError, TOKEN_CACHE_MS } from "@/lib/meli/tokens";
 import { jsonResponse, tokenPayload } from "./helpers/fixtures";
 import { memoryStore } from "./helpers/memory-store";
 import { mockMeli } from "./helpers/meli-mock";
@@ -148,5 +149,40 @@ describe("8. renovação e rotação do Refresh Token", () => {
 
   it("sem conexão: erro not_connected", async () => {
     await expect(getValidAccessToken()).rejects.toMatchObject({ code: "not_connected" });
+  });
+});
+
+describe("cache do Access Token (egress do banco)", () => {
+  it("reusa o token por até 1 min sem reler meli_connections; depois relê", async () => {
+    await seedConnection({ expiresInMs: 2 * HOUR });
+    const read = vi.spyOn(memoryStore(), "getCurrentConnection");
+    for (let i = 0; i < 5; i++) expect((await getValidAccessToken()).accessToken).toBe("APP_USR-OLD-ACCESS-42");
+    expect(read).toHaveBeenCalledTimes(1);
+    const later = Date.now() + TOKEN_CACHE_MS + 1;
+    vi.spyOn(Date, "now").mockReturnValue(later);
+    await getValidAccessToken({ now: () => new Date(later) });
+    expect(read).toHaveBeenCalledTimes(2);
+    vi.restoreAllMocks();
+  });
+
+  it("não usa o cache perto da expiração: renova", async () => {
+    await seedConnection({ expiresInMs: 6 * 60 * 1000 });
+    const meli = mockMeli({ token: () => jsonResponse(tokenPayload({ access_token: "APP_USR-NEW" })) });
+    expect((await getValidAccessToken()).accessToken).toBe("APP_USR-OLD-ACCESS-42");
+    // 2 min depois faltam 4 min (< 5 min de folga): ignora o cache e renova.
+    const later = new Date(Date.now() + 2 * 60 * 1000);
+    expect((await getValidAccessToken({ now: () => later })).accessToken).toBe("APP_USR-NEW");
+    expect(meli.tokenCalls()).toHaveLength(1);
+  });
+
+  it("um 401 do ML limpa o cache: a próxima chamada relê a conexão", async () => {
+    await seedConnection({ expiresInMs: 2 * HOUR });
+    mockMeli({ usersMe: () => jsonResponse({ message: "invalid access token" }, 401) });
+    const read = vi.spyOn(memoryStore(), "getCurrentConnection");
+    await expect(meliRequest("/users/me", { auth: true })).rejects.toMatchObject({ status: 401 });
+    await getValidAccessToken();
+    expect(read).toHaveBeenCalledTimes(2);
+    clearAccessTokenCache();
+    vi.restoreAllMocks();
   });
 });
