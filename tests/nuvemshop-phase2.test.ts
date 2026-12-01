@@ -536,6 +536,32 @@ describe("Estoque automático (fluxo com Inventory Core)", () => {
     expect(ns.stockOf(100)).toBe(Number(it.target));
   });
 
+  it("alertas do painel: loja acima da ADS, gravação com falha e saldo ADS sem atualização há 24 h", async () => {
+    const { countVariantFilters } = await import("@/lib/nuvemshop/queries");
+    const { getDashboard } = await import("@/lib/dashboard");
+    const { runShadowReconciliation } = await import("@/lib/inventory/shadow");
+    const filters = ["stock_above", "write_failed", "ads_stale"] as const;
+    await scenario({ ads: 7, nsStock: 10 });
+    await runShadowReconciliation(sql(), { requestedBy: ACTOR });
+    expect(await countVariantFilters(sql(), NS_STORE, filters)).toEqual({ stock_above: 1, write_failed: 0, ads_stale: 0 });
+    await sql().execute(`UPDATE inventory_pools SET ads_fetched_at = now() - interval '25 hours'`);
+    await sql().execute(
+      `INSERT INTO nuvemshop_write_jobs (kind, store_id, nuvemshop_product_id, variant_id, lock_key, status, mode, target_value, expires_at, idempotency_key, created_by)
+       VALUES ('STOCK', $1, 1, 100, 'alerta', 'FAILED', 'MANUAL', '7', now() + interval '1 day', 'alerta-teste', 'teste')`,
+      [NS_STORE],
+    );
+    expect(await countVariantFilters(sql(), NS_STORE, filters)).toEqual({ stock_above: 1, write_failed: 1, ads_stale: 1 });
+    expect((await getDashboard(sql())).stockAlerts.nuvemshop).toEqual({ stockAbove: 1, writeFailed: 1, adsStale: 1 });
+    // Uma gravação posterior com sucesso tira o alerta de falha; loja igual à ADS tira o de excesso.
+    await sql().execute(
+      `INSERT INTO nuvemshop_write_jobs (kind, store_id, nuvemshop_product_id, variant_id, lock_key, status, mode, target_value, expires_at, idempotency_key, created_at, created_by)
+       VALUES ('STOCK', $1, 1, 100, 'alerta', 'SUCCEEDED', 'MANUAL', '7', now() + interval '1 day', 'alerta-teste-2', now() + interval '1 second', 'teste')`,
+      [NS_STORE],
+    );
+    await sql().execute(`UPDATE nuvemshop_variants SET stock = 7 WHERE variant_id = 100`);
+    expect(await countVariantFilters(sql(), NS_STORE, filters)).toMatchObject({ stock_above: 0, write_failed: 0 });
+  });
+
   it("Inventory Core sem tempo para o produto: CORE_TIME_LIMIT, nada é escrito e a variante não perde a vez; a execução seguinte escreve", async () => {
     await scenario({ ads: 0, nsStock: 5 });
     await protect();

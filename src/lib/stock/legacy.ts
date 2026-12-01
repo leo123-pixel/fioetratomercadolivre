@@ -290,7 +290,23 @@ export async function discoverLegacyListings(sql: Sql, opts: { deadline?: number
 
 export type LinkStatus = "LINKED" | "CONFIRMED" | "PENDING" | "AMBIGUOUS" | "UNLINKED";
 
-export const LEGACY_FILTERS = ["all", "unmapped", "pending", "ambiguous", "linked", "divergent", "price_divergent", "ads_zero", "ads_unknown", "multi", "unmanageable", "awaiting"] as const;
+export const LEGACY_FILTERS = [
+  "all",
+  "unmapped",
+  "pending",
+  "ambiguous",
+  "linked",
+  "divergent",
+  "above_ads",
+  "price_divergent",
+  "sync_failed",
+  "ads_zero",
+  "ads_unknown",
+  "ads_stale",
+  "multi",
+  "unmanageable",
+  "awaiting",
+] as const;
 export type LegacyFilter = (typeof LEGACY_FILTERS)[number];
 
 /** Chave do estoque controlado no ML: anúncios do mesmo User Product compartilham o estoque. */
@@ -354,9 +370,17 @@ const FILTER_SQL: Record<LegacyFilter, string> = {
   ambiguous: "link_status = 'AMBIGUOUS'",
   linked: "link_status IN ('LINKED', 'CONFIRMED')",
   divergent: "link_status IN ('LINKED', 'CONFIRMED') AND ads_branches > 0 AND available_quantity IS NOT NULL AND GREATEST(floor(ads_total), 0) <> available_quantity",
+  // Alertas do painel: mais unidades no ML do que a ADS tem (risco de vender sem ter). Full fica de fora (estoque do ML).
+  above_ads:
+    "link_status IN ('LINKED', 'CONFIRMED') AND manageable AND ads_branches > 0 AND available_quantity IS NOT NULL AND available_quantity > GREATEST(floor(ads_total), 0)",
   price_divergent: "link_status IN ('LINKED', 'CONFIRMED') AND ads_price IS NOT NULL AND price IS NOT NULL AND ads_price <> price",
+  // Última atualização de estoque ou de preço do anúncio falhou nas últimas 24 h (uma posterior com sucesso tira o alerta).
+  sync_failed: `link_status IN ('LINKED', 'CONFIRMED') AND ((last_job_status IN ('FAILED', 'DIVERGED') AND last_job_at > now() - interval '24 hours')
+    OR (last_price_status IN ('FAILED', 'DIVERGED') AND last_price_at > now() - interval '24 hours'))`,
   ads_zero: "link_status IN ('LINKED', 'CONFIRMED') AND ads_branches > 0 AND ads_total <= 0",
   ads_unknown: "link_status IN ('LINKED', 'CONFIRMED') AND COALESCE(ads_branches, 0) = 0",
+  // Saldo da ADS em cache não é relido há mais de 24 h: o estoque do anúncio pode estar sendo calculado com dado velho.
+  ads_stale: "link_status IN ('LINKED', 'CONFIRMED') AND manageable AND ads_branches > 0 AND ads_fetched_at < now() - interval '24 hours'",
   multi: "link_status IN ('LINKED', 'CONFIRMED') AND product_pools > 1",
   unmanageable: "NOT manageable",
   awaiting: "(last_proposal_status IN ('PROPOSED', 'APPROVED') OR last_job_status IN ('QUEUED', 'RUNNING'))",

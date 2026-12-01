@@ -20,6 +20,9 @@ const FILTER_LABELS: Record<VariantFilter, string> = {
   no_sku: "Sem SKU",
   no_gtin: "Sem GTIN",
   stock_divergent: "Com divergência de estoque",
+  stock_above: "Estoque acima da ADS",
+  write_failed: "Falha ao gravar (24 h)",
+  ads_stale: "Saldo ADS sem atualização (24 h)",
   stock_unknown: "Sem estoque conhecido",
   removed: "Removidos na loja",
 };

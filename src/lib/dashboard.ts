@@ -1,6 +1,8 @@
 import { ADS_TIMEZONE, adsHoursLabel, adsHoursState } from "./ads/hours";
 import { listOrders, type OrderListItem } from "./marketplace/orders";
 import { getConnectionSummary } from "./meli/connection";
+import { countVariantFilters } from "./nuvemshop/queries";
+import { getLatestStore } from "./nuvemshop/store";
 import type { Sql } from "./sql";
 import { LEGACY_FILTERS, listLegacyListings, type LegacyFilter } from "./stock/legacy";
 import { autoPriceState, getPriceSettings, listPriceApplications, type PriceProposalView } from "./stock/prices";
@@ -32,6 +34,20 @@ export interface DashboardData {
   lastTickAt: string | null;
   lastAlert: { message: string; at: string } | null;
   events: { pending: number; failed: number };
+  /** Alertas de estoque do topo do painel (contagens; cada um leva à lista filtrada). Nuvemshop null = sem loja. */
+  stockAlerts: {
+    ml: { aboveAds: number; syncFailed: number; adsStale: number };
+    nuvemshop: { stockAbove: number; writeFailed: number; adsStale: number } | null;
+  };
+}
+
+const NS_ALERT_FILTERS = ["stock_above", "write_failed", "ads_stale"] as const;
+
+async function nuvemshopAlerts(sql: Sql): Promise<DashboardData["stockAlerts"]["nuvemshop"]> {
+  const store = await getLatestStore(sql);
+  if (!store) return null;
+  const c = await countVariantFilters(sql, store.storeId, NS_ALERT_FILTERS);
+  return { stockAbove: c.stock_above ?? 0, writeFailed: c.write_failed ?? 0, adsStale: c.ads_stale ?? 0 };
 }
 
 const TZ = ADS_TIMEZONE;
@@ -39,7 +55,7 @@ const num = (v: unknown) => Number(v ?? 0) || 0;
 
 export async function getDashboard(sql: Sql): Promise<DashboardData> {
   const stockSettings = await getStockSettings(sql);
-  const [salesRows, ordersPage, legacy, listingStatus, products, stockToday, priceToday, stockRecent, priceRecent, priceSettings, settingsRows, events, connection] =
+  const [salesRows, ordersPage, legacy, listingStatus, products, stockToday, priceToday, stockRecent, priceRecent, priceSettings, settingsRows, events, connection, nsAlerts] =
     await Promise.all([
       sql.query<{ day: string; orders: number; amount: string }>(
         `WITH days AS (
@@ -78,6 +94,7 @@ export async function getDashboard(sql: Sql): Promise<DashboardData> {
          FROM marketplace_webhook_events WHERE status IN ('PENDING', 'PROCESSING', 'RETRYING', 'FAILED')`,
       ),
       getConnectionSummary(),
+      nuvemshopAlerts(sql),
     ]);
 
   const days: SalesDay[] = salesRows.map((r) => ({ day: r.day, orders: r.orders, amount: num(r.amount) }));
@@ -116,5 +133,9 @@ export async function getDashboard(sql: Sql): Promise<DashboardData> {
     lastTickAt: tick?.at ?? null,
     lastAlert: alert?.message && alert.at ? { message: alert.message, at: alert.at } : null,
     events: { pending: events[0]?.pending ?? 0, failed: events[0]?.failed ?? 0 },
+    stockAlerts: {
+      ml: { aboveAds: legacy.counts?.above_ads ?? 0, syncFailed: legacy.counts?.sync_failed ?? 0, adsStale: legacy.counts?.ads_stale ?? 0 },
+      nuvemshop: nsAlerts,
+    },
   };
 }

@@ -785,6 +785,32 @@ describe("sincronização automática", () => {
   }, 20_000);
 });
 
+describe("alertas do painel (Mercado Livre)", () => {
+  it("anúncio acima da ADS, atualização com falha e saldo ADS sem atualização há 24 h", async () => {
+    const { listLegacyListings } = await import("@/lib/stock/legacy");
+    const { getDashboard } = await import("@/lib/dashboard");
+    await setup([item("MLB1", { available_quantity: 25 })], [{ produtoId: 100, estoque: 8 }]);
+    const p = await product(100);
+    await discover();
+    await link("MLB1", p);
+    const prop = (await preview()).proposals[0]; // lê a ADS (8) e grava o saldo em cache
+    const sql = t.sql();
+    const counts = async () => (await listLegacyListings(sql, { filter: "all", page: 1, pageSize: 1 })).counts;
+    expect(await counts()).toMatchObject({ above_ads: 1, sync_failed: 0, ads_stale: 0 });
+    await sql.execute(`UPDATE product_stocks SET fetched_at = now() - interval '25 hours'`);
+    await sql.execute(
+      `INSERT INTO stock_sync_jobs (proposal_id, pool_key, sync_mode, status, authorized_by, idempotency_key, target_quantity, completed_at)
+       VALUES ($1::bigint, $2::text, 'MANUAL', 'FAILED', 'teste', 'alerta-ml', 8, now())`,
+      [prop.id, prop.poolKey],
+    );
+    expect(await counts()).toMatchObject({ above_ads: 1, sync_failed: 1, ads_stale: 1 });
+    expect((await getDashboard(sql)).stockAlerts.ml).toEqual({ aboveAds: 1, syncFailed: 1, adsStale: 1 });
+    // Estoque do ML igual ao da ADS: sai do alerta de excesso.
+    await sql.execute(`UPDATE legacy_listings SET available_quantity = 8`);
+    expect(await counts()).toMatchObject({ above_ads: 0 });
+  });
+});
+
 describe("sincronização automática: leituras por tick", () => {
   it("30e. rodadas do mesmo tick leem os anúncios uma vez só; a simulação e o job reaproveitam a leitura", async () => {
     const m = await setup([item("MLB1", { available_quantity: 25 })], [{ produtoId: 100, estoque: 8 }]);
