@@ -1086,6 +1086,8 @@ export interface AutoResult {
   reason: string | null;
   runId?: string;
   jobs?: number;
+  /** Estoques reconferidos antes da vez (venda nova ou ADS abaixo do anunciado). */
+  urgent?: number;
 }
 
 /** Estoques conferidos por tick da automação (o tick tem ~45 s e o ML pode exigir leitura anúncio a anúncio). */
@@ -1099,6 +1101,68 @@ const AUTO_JOB_MIN_LEFT_MS = 12_000;
  */
 export interface StockTickCache {
   pools?: Promise<Pool[]>;
+}
+
+/** Maior quantidade anunciada entre os anúncios vigentes (fora do Full) do estoque, no último dado lido do ML. */
+const announcedOf = (p: Pool) =>
+  Math.max(0, ...p.rows.filter((r) => (r.status === "active" || r.status === "paused") && r.logisticType !== "fulfillment").map((r) => r.availableQuantity ?? 0));
+
+/**
+ * Estoques conferidos dentro do intervalo que precisam de nova conferência já: desde a última conferência houve
+ * (a) pedido novo com o produto (Mercado Livre ou compromisso da Nuvemshop) ou (b) leitura mais nova da ADS pelo
+ * Inventory Core com saldo abaixo do total anunciado no ML para o produto. Cada sinal gera no máximo uma nova
+ * conferência (depois dela, a conferência é mais nova que o sinal): não há laço, nem com estoque bloqueado.
+ */
+async function urgentPoolKeys(sql: Sql, pools: Pool[], all: Pool[], lastCheck: Map<string, Date>, windowMin: number): Promise<Set<string>> {
+  const checked = pools.filter((p) => lastCheck.has(p.key) && p.components);
+  if (!checked.length) return new Set();
+  const productIds = [...new Set(checked.flatMap((p) => p.components!.map((c) => c.productId)))];
+  const [events, readings] = await Promise.all([
+    sql.query<{ productId: number; at: Date }>(
+      `WITH ev AS (
+         SELECT comp.product_id, o.received_at AS at
+         FROM marketplace_order_items i JOIN marketplace_order_inbox o ON o.id = i.order_id
+         CROSS JOIN LATERAL (
+           SELECT c.product_id FROM marketplace_mapping_components c WHERE c.mapping_id = i.mapping_id
+           UNION ALL
+           SELECT i.product_id WHERE NOT EXISTS (SELECT 1 FROM marketplace_mapping_components c WHERE c.mapping_id = i.mapping_id)
+         ) comp
+         WHERE i.mapping_status = 'MAPPED' AND o.received_at > now() - make_interval(mins => $2::int)
+         UNION ALL
+         SELECT r.product_id, r.created_at FROM inventory_reservations r
+         WHERE r.channel = 'nuvemshop' AND NOT r.simulated AND r.created_at > now() - make_interval(mins => $2::int)
+       )
+       SELECT product_id AS "productId", max(at) AS at FROM ev WHERE product_id = ANY($1::int[]) GROUP BY 1`,
+      [productIds, windowMin],
+    ),
+    sql.query<{ productId: number; qty: string; at: Date }>(
+      `SELECT product_id AS "productId", max(ads_quantity)::text AS qty, max(ads_fetched_at) AS at FROM inventory_pools
+       WHERE product_id = ANY($1::int[]) AND ads_status = 'KNOWN' AND ads_fetched_at > now() - make_interval(mins => $2::int)
+       GROUP BY 1`,
+      [productIds, windowMin],
+    ),
+  ]);
+  const lastEvent = new Map(events.map((e) => [e.productId, new Date(e.at)]));
+  const reading = new Map(readings.map((r) => [r.productId, { qty: Number(r.qty), at: new Date(r.at) }]));
+  // Total anunciado no ML por produto (todos os estoques que usam o produto, inclusive pausados em espera).
+  const exposure = new Map<number, number>();
+  for (const p of all) {
+    if (!p.components || p.compositionError || !(p.consumer || p.standby)) continue;
+    const q = announcedOf(p);
+    for (const c of p.components) exposure.set(c.productId, (exposure.get(c.productId) ?? 0) + q * c.quantity);
+  }
+  const out = new Set<string>();
+  for (const p of checked) {
+    const since = lastCheck.get(p.key)!.getTime();
+    const hit = p.components!.some((c) => {
+      const ev = lastEvent.get(c.productId);
+      if (ev && ev.getTime() > since) return true;
+      const r = reading.get(c.productId);
+      return !!r && r.at.getTime() > since && (exposure.get(c.productId) ?? 0) > Math.max(0, Math.floor(r.qty));
+    });
+    if (hit) out.add(p.key);
+  }
+  return out;
 }
 
 export async function runAutoStockSync(sql: Sql, opts: { deadline?: number; force?: boolean; cache?: StockTickCache } = {}): Promise<AutoResult> {
@@ -1128,18 +1192,24 @@ export async function runAutoStockSync(sql: Sql, opts: { deadline?: number; forc
     // Rodízio: cada estoque é conferido no máximo uma vez por intervalo; o que não couber num tick fica para o próximo.
     // Não contam como conferidos: falha ao ler a ADS (fora do ar/sem tempo) e propostas que ficaram sem atualização
     // (acima do limite por execução) — esses voltam no próximo tick.
+    let urgent = 0;
     if (!opts.force) {
-      const recent = new Set(
+      const recent = new Map(
         (
-          await sql.query<{ poolKey: string }>(
-            `SELECT DISTINCT p.pool_key AS "poolKey" FROM stock_sync_proposals p JOIN stock_sync_runs r ON r.id = p.run_id
+          await sql.query<{ poolKey: string; at: Date }>(
+            `SELECT p.pool_key AS "poolKey", max(p.created_at) AS at FROM stock_sync_proposals p JOIN stock_sync_runs r ON r.id = p.run_id
              WHERE r.mode = 'AUTO' AND p.created_at > now() - make_interval(mins => $1::int)
-               AND COALESCE(p.reason_code, '') <> 'ADS_ERROR' AND p.status NOT IN ('PROPOSED', 'SUPERSEDED')`,
+               AND COALESCE(p.reason_code, '') <> 'ADS_ERROR' AND p.status NOT IN ('PROPOSED', 'SUPERSEDED')
+             GROUP BY p.pool_key`,
             [settings.autoSyncIntervalMin],
           )
-        ).map((r) => r.poolKey),
+        ).map((r) => [r.poolKey, new Date(r.at)]),
       );
-      pools = pools.filter((p) => !recent.has(p.key));
+      // Correção imediata: estoques já conferidos no intervalo, mas com venda nova (ML ou Nuvemshop) ou com leitura
+      // da ADS mais nova mostrando o ML acima do saldo, voltam na frente da fila, sem esperar o rodízio.
+      const urgentKeys = await urgentPoolKeys(sql, pools, all, recent, settings.autoSyncIntervalMin);
+      urgent = urgentKeys.size;
+      pools = [...pools.filter((p) => urgentKeys.has(p.key)), ...pools.filter((p) => !recent.has(p.key))];
       if (!pools.length) return { ran: false, reason: "Todos os estoques já conferidos neste intervalo" };
     }
     pools = pools.slice(0, AUTO_POOLS_PER_TICK);
@@ -1166,7 +1236,7 @@ export async function runAutoStockSync(sql: Sql, opts: { deadline?: number; forc
         await sql.execute(`UPDATE stock_sync_proposals SET status = 'SKIPPED', reason = 'Atualização já em andamento' WHERE id = $1::bigint`, [p.id]);
       }
     }
-    return { ran: true, reason: null, runId: preview.runId, jobs: jobIds.length };
+    return { ran: true, reason: null, runId: preview.runId, jobs: jobIds.length, urgent };
   } finally {
     await releaseLease(sql, owner, "stock-auto-sync").catch(() => undefined);
   }
