@@ -214,6 +214,40 @@ describe("motor de correspondência", () => {
     expect(qs.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(9);
   });
 
+  it("8b. anúncio ativo + anúncio pausado do mesmo produto: o ativo fica com todo o saldo e o pausado vai a 0", async () => {
+    const m = await setup(
+      [item("MLB1", { available_quantity: 219 }), item("MLB2", { available_quantity: 183, status: "paused", sub_status: [] })],
+      [{ produtoId: 100, estoque: 172 }],
+    );
+    const p = await product(100);
+    await discover();
+    await link("MLB1", p);
+    await link("MLB2", p);
+    const r = await preview();
+    expect(byItem(r.proposals, "MLB1")).toMatchObject({ status: "PROPOSED", proposedQuantity: 172 });
+    expect(byItem(r.proposals, "MLB2")).toMatchObject({ status: "PROPOSED", proposedQuantity: 0 });
+    // Aplicado: o ativo vende o saldo inteiro; o pausado não guarda estoque para vender de novo se for reativado.
+    await approve(r.proposals.map((x) => x.id));
+    expect(m.state.items.get("MLB1")!.available_quantity).toBe(172);
+    expect(m.state.items.get("MLB2")!.available_quantity).toBe(0);
+    // Reativado, volta a disputar o saldo: sem regra de alocação, bloqueia de novo (nada é multiplicado).
+    m.state.items.get("MLB2")!.status = "active";
+    await discover();
+    expect((await preview()).proposals.every((x) => x.reasonCode === "ALLOCATION_REQUIRED")).toBe(true);
+  });
+
+  it("8c. dois pausados do mesmo produto continuam exigindo a regra de alocação", async () => {
+    await setup(
+      [item("MLB1", { available_quantity: 5, status: "paused", sub_status: [] }), item("MLB2", { available_quantity: 5, status: "paused", sub_status: [] })],
+      [{ produtoId: 100, estoque: 9 }],
+    );
+    const p = await product(100);
+    await discover();
+    await link("MLB1", p);
+    await link("MLB2", p);
+    expect((await preview()).proposals.every((x) => x.reasonCode === "ALLOCATION_REQUIRED")).toBe(true);
+  });
+
   it("9. variações: vínculo por variação e PUT com todas as variações (só a alvo muda)", async () => {
     const m = await setup(
       [
@@ -808,6 +842,20 @@ describe("alertas do painel (Mercado Livre)", () => {
     // Estoque do ML igual ao da ADS: sai do alerta de excesso.
     await sql.execute(`UPDATE legacy_listings SET available_quantity = 8`);
     expect(await counts()).toMatchObject({ above_ads: 0 });
+  });
+
+  it("acima da ADS vale o total do produto: dois anúncios abaixo da ADS cada um, mas a soma acima", async () => {
+    const { listLegacyListings } = await import("@/lib/stock/legacy");
+    await setup([item("MLB1", { available_quantity: 22 }), item("MLB2", { available_quantity: 27 })], [{ produtoId: 100, estoque: 29 }]);
+    const p = await product(100);
+    await discover();
+    await link("MLB1", p);
+    await link("MLB2", p);
+    await preview(); // grava o saldo da ADS (29) em cache
+    const counts = async () => (await listLegacyListings(t.sql(), { filter: "all", page: 1, pageSize: 1 })).counts;
+    expect((await counts()).above_ads).toBe(2); // 22 + 27 = 49 > 29
+    await t.sql().execute(`UPDATE legacy_listings SET available_quantity = 14`);
+    expect((await counts()).above_ads).toBe(0); // 14 + 14 = 28 ≤ 29
   });
 });
 

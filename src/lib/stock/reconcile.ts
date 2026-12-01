@@ -64,6 +64,11 @@ export interface Pool extends PoolRef {
   maxQuantity: number | null;
   /** Consome saldo físico da ADS (vigente e fora do Full) — entra na divisão do estoque. */
   consumer: boolean;
+  /**
+   * Anúncio pausado de um produto que tem outro anúncio ATIVO no ML: não disputa o saldo (o ativo fica com tudo) e o
+   * estoque dele vai a 0, para não vender duas vezes o mesmo saldo se for reativado. Reativado, volta a ser consumidor.
+   */
+  standby: boolean;
 }
 
 export async function loadPools(sql: Sql): Promise<Pool[]> {
@@ -106,10 +111,18 @@ export async function loadPools(sql: Sql): Promise<Pool[]> {
       compositionError: signatures.size > 1 ? "Anúncios que compartilham o mesmo estoque estão vinculados a produtos ou composições diferentes" : null,
       maxQuantity: caps.length ? Math.min(...caps) : null,
       consumer: false,
+      standby: false,
     });
   }
+  const linked = (p: Pool) => !!p.components && !p.compositionError;
+  const live = (p: Pool, status: string) => p.rows.some((r) => r.status === status && r.logisticType !== "fulfillment");
+  // Produtos com anúncio ativo (fora do Full): os anúncios só pausados desses produtos ficam em espera, com estoque 0.
+  const withActive = new Set(pools.filter((p) => linked(p) && live(p, "active")).flatMap((p) => p.components!.map((c) => c.productId)));
   for (const p of pools) {
-    p.consumer = !!p.components && !p.compositionError && p.rows.some((r) => (r.status === "active" || r.status === "paused") && r.logisticType !== "fulfillment");
+    const active = linked(p) && live(p, "active");
+    const paused = linked(p) && !active && live(p, "paused");
+    p.standby = paused && p.components!.some((c) => withActive.has(c.productId));
+    p.consumer = active || (paused && !p.standby);
   }
   return pools;
 }
@@ -311,7 +324,8 @@ async function evaluatePool(pool: Pool, ctx: Context): Promise<Evaluation> {
   // 1. Saldo ADS e alocação por componente.
   const comps: ComponentCalc[] = [];
   let blocked: { code: string; reason: string } | null = null;
-  for (const c of pool.components) {
+  // Pausado com outro anúncio ativo do mesmo produto: estoque 0 (só reduz; o saldo fica todo com o anúncio ativo).
+  for (const c of pool.standby ? [] : pool.components) {
     const ads = ctx.ads.get(c.productId);
     const policy = ctx.policies.get(c.productId);
     const reserve = policy?.safetyReserve ?? ctx.settings.defaultSafetyReserve;
@@ -361,12 +375,15 @@ async function evaluatePool(pool: Pool, ctx: Context): Promise<Evaluation> {
     e.pendingOrders = comps[0].pending;
   }
   let proposed: number | null = null;
-  if (!blocked) {
+  if (pool.standby) proposed = 0;
+  else if (!blocked) {
     proposed = Math.min(...comps.map((c) => c.units!));
     if (pool.maxQuantity !== null) proposed = Math.min(proposed, pool.maxQuantity);
   }
   e.proposedQuantity = proposed;
-  e.calculation = { components: comps, maxQuantity: pool.maxQuantity, formula: "max(0, ⌊ADS⌋ − reserva − ⌈pedidos pendentes⌉) ÷ estoques ÷ qtd por venda" };
+  e.calculation = pool.standby
+    ? { standby: true, maxQuantity: pool.maxQuantity, formula: "Anúncio pausado; o produto tem outro anúncio ativo no ML, que fica com todo o saldo da ADS: estoque 0" }
+    : { components: comps, maxQuantity: pool.maxQuantity, formula: "max(0, ⌊ADS⌋ − reserva − ⌈pedidos pendentes⌉) ÷ estoques ÷ qtd por venda" };
 
   // 2. Estado remoto e modelo de estoque (sempre lido, para exibir o que existe no ML).
   try {
