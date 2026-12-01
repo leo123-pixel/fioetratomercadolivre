@@ -1076,7 +1076,15 @@ const AUTO_POOLS_PER_TICK = 60;
 /** Tempo mínimo para começar uma atualização automática (reler ADS e ML, gravar e conferir). */
 const AUTO_JOB_MIN_LEFT_MS = 12_000;
 
-export async function runAutoStockSync(sql: Sql, opts: { deadline?: number; force?: boolean } = {}): Promise<AutoResult> {
+/**
+ * Leitura de loadPools() compartilhada pelas rodadas de um mesmo tick (egress do banco: era relida em cada rodada).
+ * Vínculos alterados no meio do tick valem a partir do tick seguinte; ADS e ML continuam lidos ao vivo antes de gravar.
+ */
+export interface StockTickCache {
+  pools?: Promise<Pool[]>;
+}
+
+export async function runAutoStockSync(sql: Sql, opts: { deadline?: number; force?: boolean; cache?: StockTickCache } = {}): Promise<AutoResult> {
   const settings = await getStockSettings(sql);
   const state = autoSyncState(settings);
   if (!state.active) return { ran: false, reason: state.reason };
@@ -1086,7 +1094,8 @@ export async function runAutoStockSync(sql: Sql, opts: { deadline?: number; forc
   const owner = randomUUID();
   if (!(await acquireLease(sql, owner, "stock-auto-sync"))) return { ran: false, reason: "Outra execução em andamento" };
   try {
-    const all = await loadPools(sql);
+    const cache = opts.cache;
+    const all = await (cache ? (cache.pools ??= loadPools(sql)) : loadPools(sql));
     let pools = all.filter((p) => p.components && !p.compositionError);
     if (settings.autoSyncScope === "APPROVED_GROUPS") {
       const approved = new Set(
@@ -1169,8 +1178,9 @@ export async function runStockSyncTick(sql: Sql, deadline: number): Promise<{ pr
   // Várias rodadas enquanto houver tempo: cada uma confere um lote do rodízio; para quando todos foram conferidos
   // no intervalo, quando a ADS cai ou quando o tempo acaba.
   let auto: AutoResult = { ran: false, reason: "Sem tempo neste ciclo" };
+  const cache: StockTickCache = {};
   for (let round = 0; round < 8 && timeLeft(deadline) > 15_000; round++) {
-    const r = await runAutoStockSync(sql, { deadline });
+    const r = await runAutoStockSync(sql, { deadline, cache });
     if (round === 0 || r.ran) auto = r;
     if (!r.ran) break;
   }

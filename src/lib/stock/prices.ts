@@ -285,6 +285,27 @@ async function loadLinkedRows(sql: Sql, itemIds?: string[]): Promise<LinkedRow[]
   );
 }
 
+/**
+ * Só os códigos dos anúncios que loadLinkedRows() devolveria (mesmo filtro), para a automação escolher o lote da vez:
+ * ~15 bytes por anúncio em vez de título, produto e composição (egress do banco).
+ */
+async function loadLinkedItemIds(sql: Sql): Promise<string[]> {
+  return (
+    await sql.query<{ itemId: string }>(
+      `SELECT DISTINCT ll.marketplace_item_id AS "itemId" FROM legacy_listings ll
+       WHERE ll.removed_at IS NULL
+         AND (EXISTS (SELECT 1 FROM marketplace_listings l2 WHERE l2.marketplace_item_id = ll.marketplace_item_id AND l2.status <> 'deleted')
+              OR EXISTS (SELECT 1 FROM marketplace_product_mappings m2 WHERE m2.active AND m2.mapping_type = 'ITEM' AND m2.marketplace_item_id = ll.marketplace_item_id))
+       ORDER BY ll.marketplace_item_id`,
+    )
+  ).map((r) => r.itemId);
+}
+
+/** Anúncios vinculados lidos uma vez por tick e compartilhados pelas rodadas da automação de preço. */
+export interface PriceTickCache {
+  itemIds?: Promise<string[]>;
+}
+
 /** Preço ao vivo na ADS (o cache product_prices é atualizado como efeito colateral). Chave: products.id. */
 export async function fetchAdsPrices(sql: Sql, productIds: number[], settings: PriceSyncSettings, opts: PagedReadOptions = {}): Promise<Map<number, AdsPrice>> {
   const out = new Map<number, AdsPrice>();
@@ -714,7 +735,7 @@ export interface AutoPriceResult {
  * Confere os anúncios legados vinculados cujo preço não foi conferido pela automação dentro do intervalo, e aplica
  * as diferenças elegíveis com as mesmas reconsultas e travas da aplicação manual (promoção, kit, preço ausente…).
  */
-export async function runAutoPriceSync(sql: Sql, opts: { deadline?: number; force?: boolean } = {}): Promise<AutoPriceResult> {
+export async function runAutoPriceSync(sql: Sql, opts: { deadline?: number; force?: boolean; cache?: PriceTickCache } = {}): Promise<AutoPriceResult> {
   const settings = await getPriceSettings(sql);
   const state = autoPriceState(settings);
   if (!state.active) return { ran: false, reason: state.reason };
@@ -724,7 +745,8 @@ export async function runAutoPriceSync(sql: Sql, opts: { deadline?: number; forc
   const owner = randomUUID();
   if (!(await acquireLease(sql, owner, "price-auto-sync"))) return { ran: false, reason: "Outra execução em andamento" };
   try {
-    let itemIds = [...new Set((await loadLinkedRows(sql)).map((r) => r.itemId))];
+    const cache = opts.cache;
+    let itemIds = await (cache ? (cache.itemIds ??= loadLinkedItemIds(sql)) : loadLinkedItemIds(sql));
     if (!itemIds.length) return { ran: false, reason: "Nenhum anúncio legado vinculado" };
     // ADS fora do ar há pouco (nesta instância): nem consulta; o próximo tick tenta de novo.
     const down = adsUnavailable();

@@ -7,7 +7,7 @@ import { logger } from "../logger";
 import { MeliAuthError } from "../meli/tokens";
 import { syncAllListings } from "../publish/listings";
 import { getSql, type Sql } from "../sql";
-import { autoPriceState, getPriceSettings, runAutoPriceSync } from "../stock/prices";
+import { autoPriceState, getPriceSettings, type PriceTickCache, runAutoPriceSync } from "../stock/prices";
 import { discoverLegacyListings } from "../stock/legacy";
 import { runStockSyncTick } from "../stock/reconcile";
 import { getStore } from "../store";
@@ -235,8 +235,9 @@ export async function runTick(sql: Sql, trigger: Trigger): Promise<TickResult> {
     const stockDeadline = priceAuto ? mlDeadline - reserve : mlDeadline;
     await runStockSyncTick(sql, stockDeadline).catch((err) => logger.error("Falha na sincronização de estoque", { err }));
     // Várias rodadas de preço enquanto houver tempo (cada uma confere um lote; para quando tudo foi conferido).
+    const priceCache: PriceTickCache = {};
     for (let round = 0; priceAuto && round < 8 && mlLeft() > 14_000; round++) {
-      const r = await runAutoPriceSync(sql, { deadline: mlDeadline }).catch((err) => {
+      const r = await runAutoPriceSync(sql, { deadline: mlDeadline, cache: priceCache }).catch((err) => {
         logger.error("Falha na sincronização automática de preço", { err });
         return null;
       });
