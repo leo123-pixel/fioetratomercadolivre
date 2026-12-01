@@ -339,6 +339,12 @@ describe("preço automático", () => {
       expect(s.puts).toEqual([{ path: "/items/MLB31", body: { price: 52 } }]); // +100% fica para aprovação; promoção nunca
       // Dentro do intervalo nada é reconsultado.
       expect(await runAutoPriceSync(sql)).toMatchObject({ ran: false, reason: expect.stringMatching(/já conferidos/) });
+      // Rodadas do mesmo tick compartilham a lista de anúncios (egress do banco): uma leitura só.
+      const reads = vi.spyOn(sql, "query");
+      const cache = {};
+      for (let i = 0; i < 3; i++) expect(await runAutoPriceSync(sql, { cache })).toMatchObject({ ran: false });
+      expect(reads.mock.calls.filter(([q]) => String(q).includes('DISTINCT ll.marketplace_item_id')).length).toBe(1);
+      reads.mockRestore();
       await updatePriceSettings(sql, { autoApplyLargeChanges: true }, ACTOR);
       const second = await runAutoPriceSync(sql, { force: true });
       expect(second).toMatchObject({ ran: true, applied: 1 });

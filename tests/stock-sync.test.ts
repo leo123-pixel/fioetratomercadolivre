@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { POST as discoverPost } from "@/app/api/legacy-listings/discover/route";
 import { GET as listGet } from "@/app/api/legacy-listings/route";
 import { DELETE as mapDelete, POST as mapPost } from "@/app/api/legacy-listings/[id]/map/route";
@@ -779,6 +779,34 @@ describe("sincronização automática", () => {
       const [exp] = await sql.query<{ status: string; code: string }>(`SELECT status, error_code AS code FROM stock_sync_jobs WHERE idempotency_key = 'auto:antigo'`);
       expect(exp).toEqual({ status: "STALE", code: "EXPIRED" });
       expect(m.state.items.get("MLB1")!.available_quantity).toBe(7);
+    } finally {
+      delete process.env.STOCK_AUTO_SYNC_ENABLED;
+    }
+  }, 20_000);
+});
+
+describe("sincronização automática: leituras por tick", () => {
+  it("30e. rodadas do mesmo tick leem os anúncios uma vez só; a simulação e o job reaproveitam a leitura", async () => {
+    const m = await setup([item("MLB1", { available_quantity: 25 })], [{ produtoId: 100, estoque: 8 }]);
+    const p1 = await product(100);
+    await discover();
+    await link("MLB1", p1);
+    const sql = t.sql();
+    const patch = (body: unknown) => settingsPatch(makeRequest("/api/stock-sync/settings", { method: "PATCH", cookies: adminCookies(), headers: ORIGIN, body }));
+    process.env.STOCK_AUTO_SYNC_ENABLED = "true";
+    try {
+      await approve([(await preview(["MLB1"])).proposals[0].id]);
+      await patch({ homologate: true });
+      await patch({ autoSyncEnabled: true });
+      m.state.ads[0].estoque = 5;
+      const reads = vi.spyOn(sql, "query");
+      const cache = {};
+      expect(await runAutoStockSync(sql, { cache })).toMatchObject({ ran: true, jobs: 1 });
+      expect(await runAutoStockSync(sql, { cache })).toMatchObject({ ran: false, reason: expect.stringMatching(/já conferidos/) });
+      expect(reads.mock.calls.filter(([q]) => String(q).includes('AS "rowId"')).length).toBe(1);
+      reads.mockRestore();
+      // A escrita continua com ADS e ML lidos ao vivo.
+      expect(m.state.items.get("MLB1")!.available_quantity).toBe(5);
     } finally {
       delete process.env.STOCK_AUTO_SYNC_ENABLED;
     }
