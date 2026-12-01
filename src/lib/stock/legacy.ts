@@ -371,8 +371,11 @@ const FILTER_SQL: Record<LegacyFilter, string> = {
   linked: "link_status IN ('LINKED', 'CONFIRMED')",
   divergent: "link_status IN ('LINKED', 'CONFIRMED') AND ads_branches > 0 AND available_quantity IS NOT NULL AND GREATEST(floor(ads_total), 0) <> available_quantity",
   // Alertas do painel: mais unidades no ML do que a ADS tem (risco de vender sem ter). Full fica de fora (estoque do ML).
-  above_ads:
-    "link_status IN ('LINKED', 'CONFIRMED') AND manageable AND ads_branches > 0 AND available_quantity IS NOT NULL AND available_quantity > GREATEST(floor(ads_total), 0)",
+  // Vale o TOTAL do produto: anúncios com estoques separados (outro User Product) vendem do mesmo saldo da ADS.
+  above_ads: `link_status IN ('LINKED', 'CONFIRMED') AND manageable AND ads_branches > 0 AND available_quantity IS NOT NULL
+    AND (SELECT sum(q) FROM (SELECT max(b2.available_quantity) AS q FROM base b2
+                             WHERE b2.link_product_id = enriched.link_product_id AND b2.manageable GROUP BY b2.pool_key) per_pool)
+        > GREATEST(floor(ads_total), 0)`,
   price_divergent: "link_status IN ('LINKED', 'CONFIRMED') AND ads_price IS NOT NULL AND price IS NOT NULL AND ads_price <> price",
   // Última atualização de estoque ou de preço do anúncio falhou nas últimas 24 h (uma posterior com sucesso tira o alerta).
   sync_failed: `link_status IN ('LINKED', 'CONFIRMED') AND ((last_job_status IN ('FAILED', 'DIVERGED') AND last_job_at > now() - interval '24 hours')
