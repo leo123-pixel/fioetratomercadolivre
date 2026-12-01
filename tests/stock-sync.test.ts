@@ -859,6 +859,77 @@ describe("alertas do painel (Mercado Livre)", () => {
   });
 });
 
+describe("sincronização automática: correção imediata", () => {
+  it("30f. venda nova depois da conferência: o estoque volta na frente da fila no próximo tick (sem esperar o intervalo) e só uma vez", async () => {
+    const m = await setup([item("MLB1", { available_quantity: 25 })], [{ produtoId: 100, estoque: 8 }]);
+    const p = await product(100);
+    await discover();
+    await link("MLB1", p);
+    const sql = t.sql();
+    const patch = (body: unknown) => settingsPatch(makeRequest("/api/stock-sync/settings", { method: "PATCH", cookies: adminCookies(), headers: ORIGIN, body }));
+    process.env.STOCK_AUTO_SYNC_ENABLED = "true";
+    try {
+      await approve([(await preview()).proposals[0].id]);
+      await patch({ homologate: true });
+      await patch({ autoSyncEnabled: true });
+      expect(await runAutoStockSync(sql)).toMatchObject({ ran: true });
+      expect(m.state.items.get("MLB1")!.available_quantity).toBe(8);
+      expect(await runAutoStockSync(sql)).toMatchObject({ ran: false, reason: expect.stringMatching(/já conferidos/) });
+      // Venda de 2 no ML, ainda não baixada na ADS (que continua com 8): o anúncio é corrigido já.
+      const [{ id: orderId }] = await sql.query<{ id: string }>(
+        `INSERT INTO marketplace_order_inbox (marketplace_order_id, seller_id, order_status, total_amount, date_created) VALUES ('9001', 's', 'paid', 10, now()) RETURNING id::text AS id`,
+      );
+      await sql.execute(
+        `INSERT INTO marketplace_order_items (order_id, line_key, marketplace_item_id, quantity, product_id, mapping_status) VALUES ($1::bigint, 'l1', 'MLB1', 2, $2::int, 'MAPPED')`,
+        [orderId, p],
+      );
+      expect(await runAutoStockSync(sql)).toMatchObject({ ran: true, urgent: 1, jobs: 1 });
+      expect(m.state.items.get("MLB1")!.available_quantity).toBe(6);
+      // O sinal já foi atendido: não fica reconferindo a cada tick.
+      expect(await runAutoStockSync(sql)).toMatchObject({ ran: false, reason: expect.stringMatching(/já conferidos/) });
+    } finally {
+      delete process.env.STOCK_AUTO_SYNC_ENABLED;
+    }
+  }, 20_000);
+});
+
+describe("sincronização automática: correção imediata (leitura da ADS)", () => {
+  it("30g. leitura mais nova da ADS (Inventory Core) abaixo do anunciado: reconfere já; leitura acima não", async () => {
+    const m = await setup([item("MLB1", { available_quantity: 25 })], [{ produtoId: 100, estoque: 8 }]);
+    const p = await product(100);
+    await discover();
+    await link("MLB1", p);
+    const sql = t.sql();
+    const patch = (body: unknown) => settingsPatch(makeRequest("/api/stock-sync/settings", { method: "PATCH", cookies: adminCookies(), headers: ORIGIN, body }));
+    process.env.STOCK_AUTO_SYNC_ENABLED = "true";
+    try {
+      await approve([(await preview()).proposals[0].id]);
+      await patch({ homologate: true });
+      await patch({ autoSyncEnabled: true });
+      expect(await runAutoStockSync(sql)).toMatchObject({ ran: true });
+      // Posição do Inventory Core para o produto (o núcleo lê a ADS ao vivo para a Nuvemshop).
+      const [{ id: sku }] = await sql.query<{ id: string }>(
+        `INSERT INTO inventory_skus (product_id, ads_product_id, sku_code) VALUES ($1, 100, 'ADS-100') RETURNING id::text AS id`,
+        [p],
+      );
+      // Leitura nova com 10 (acima dos 8 anunciados): nada a corrigir, continua no rodízio.
+      await sql.execute(
+        `INSERT INTO inventory_pools (sku_id, product_id, warehouse_code, pool_key, ads_status, ads_quantity, ads_fetched_at)
+         VALUES ($1::bigint, $2, 'principal', 'teste', 'KNOWN', 10, now())`,
+        [sku, p],
+      );
+      expect(await runAutoStockSync(sql)).toMatchObject({ ran: false, reason: expect.stringMatching(/já conferidos/) });
+      // Venda no balcão: a ADS caiu para 5 e o Inventory Core leu antes da vez do anúncio.
+      m.state.ads[0].estoque = 5;
+      await sql.execute(`UPDATE inventory_pools SET ads_quantity = 5, ads_fetched_at = now() + interval '1 second' WHERE product_id = $1`, [p]);
+      expect(await runAutoStockSync(sql)).toMatchObject({ ran: true, urgent: 1 });
+      expect(m.state.items.get("MLB1")!.available_quantity).toBe(5);
+    } finally {
+      delete process.env.STOCK_AUTO_SYNC_ENABLED;
+    }
+  }, 20_000);
+});
+
 describe("sincronização automática: leituras por tick", () => {
   it("30e. rodadas do mesmo tick leem os anúncios uma vez só; a simulação e o job reaproveitam a leitura", async () => {
     const m = await setup([item("MLB1", { available_quantity: 25 })], [{ produtoId: 100, estoque: 8 }]);
