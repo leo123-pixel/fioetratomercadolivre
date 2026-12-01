@@ -266,6 +266,10 @@ details.raw pre { max-height: 320px; overflow: auto; background: var(--bg); padd
 
 /* ---------------------------------------------------------------- Painel */
 .dash-status { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+.dash-stock-alerts { margin-bottom: 16px; border-left: 4px solid var(--success-fg); }
+.dash-stock-alerts.warn { border-left-color: var(--warn-fg); }
+.dash-stock-alerts.danger { border-left-color: var(--danger-fg); }
+.dash-stock-alerts h2 { margin-top: 0; }
 .dash-status .chip { font-size: 0.8rem; padding: 4px 10px; }
 .dash-kpis { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
 @media (max-width: 1280px) { .dash-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); } }

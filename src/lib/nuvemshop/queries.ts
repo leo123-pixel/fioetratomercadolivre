@@ -17,6 +17,9 @@ export const VARIANT_FILTERS = [
   "no_sku",
   "no_gtin",
   "stock_divergent",
+  "stock_above",
+  "write_failed",
+  "ads_stale",
   "stock_unknown",
   "removed",
 ] as const;
@@ -80,7 +83,9 @@ const BASE = `
     FROM nuvemshop_variant_mappings s WHERE s.store_id = v.store_id AND s.variant_id = v.variant_id AND s.status = 'SUGGESTED') sg ON true
   LEFT JOIN products sp ON sp.id = sg.product_id
   LEFT JOIN inventory_pools ip ON ip.product_id = cm.product_id AND ip.warehouse_code = $2
-  LEFT JOIN inventory_channel_allocations na ON na.pool_id = ip.id AND na.channel = 'nuvemshop'`;
+  LEFT JOIN inventory_channel_allocations na ON na.pool_id = ip.id AND na.channel = 'nuvemshop'
+  LEFT JOIN LATERAL (SELECT j.status, j.updated_at FROM nuvemshop_write_jobs j WHERE j.store_id = v.store_id AND j.variant_id = v.variant_id
+                     ORDER BY j.created_at DESC LIMIT 1) wj ON true`;
 
 const DUP_SKU = `(v.sku_norm IS NOT NULL AND EXISTS (SELECT 1 FROM nuvemshop_variants d WHERE d.store_id = v.store_id AND d.sku_norm = v.sku_norm AND d.variant_id <> v.variant_id AND d.sync_status = 'ACTIVE'))`;
 const DUP_GTIN = `(v.gtin IS NOT NULL AND EXISTS (SELECT 1 FROM nuvemshop_variants d WHERE d.store_id = v.store_id AND d.gtin = v.gtin AND d.variant_id <> v.variant_id AND d.sync_status = 'ACTIVE'))`;
@@ -96,6 +101,12 @@ const FILTER_SQL: Record<VariantFilter, string> = {
   no_sku: `v.sync_status = 'ACTIVE' AND v.sku_norm IS NULL`,
   no_gtin: `v.sync_status = 'ACTIVE' AND v.gtin IS NULL`,
   stock_divergent: `v.sync_status = 'ACTIVE' AND cm.status = 'CONFIRMED' AND v.stock_management AND v.stock IS NOT NULL AND ip.ads_status = 'KNOWN' AND v.stock <> floor(ip.ads_quantity)::int`,
+  // Alertas do painel. Mais unidades na loja do que a ADS tem: risco de vender sem ter (incidente IGORA, 27/11/2026).
+  stock_above: `v.sync_status = 'ACTIVE' AND cm.status = 'CONFIRMED' AND v.stock_management AND v.stock IS NOT NULL AND ip.ads_status = 'KNOWN' AND v.stock > GREATEST(floor(ip.ads_quantity), 0)::int`,
+  // Última gravação (estoque ou preço) da variante falhou nas últimas 24 h ou ficou com resultado incerto.
+  write_failed: `v.sync_status = 'ACTIVE' AND (wj.status IN ('UNCERTAIN', 'REQUIRES_RECONCILIATION') OR (wj.status = 'FAILED' AND wj.updated_at > now() - interval '24 hours'))`,
+  // Saldo da ADS do produto vinculado não é relido pelo Inventory Core há mais de 24 h.
+  ads_stale: `v.sync_status = 'ACTIVE' AND cm.status = 'CONFIRMED' AND v.stock_management AND ip.ads_fetched_at < now() - interval '24 hours'`,
   stock_unknown: `v.sync_status = 'ACTIVE' AND (v.stock_management IS DISTINCT FROM true OR v.stock IS NULL)`,
   removed: `v.sync_status = 'REMOVED'`,
 };
@@ -119,6 +130,14 @@ const SELECT = `
 
 export async function nuvemshopWarehouse(sql: Sql): Promise<string> {
   return (await getInventorySettings(sql)).channelWarehouses.nuvemshop ?? "principal";
+}
+
+/** Só as contagens de alguns filtros (painel): sem listar variantes. */
+export async function countVariantFilters<F extends VariantFilter>(sql: Sql, storeId: string, filters: readonly F[]): Promise<Record<F, number>> {
+  const warehouse = await nuvemshopWarehouse(sql);
+  const cols = filters.map((f) => `count(*) FILTER (WHERE ${FILTER_SQL[f]})::int AS "${f}"`).join(", ");
+  const [row] = await sql.query<Record<F, number>>(`SELECT ${cols} ${BASE} WHERE v.store_id = $1`, [storeId, warehouse]);
+  return row;
 }
 
 export async function listVariants(

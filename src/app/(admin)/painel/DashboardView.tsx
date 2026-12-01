@@ -31,7 +31,6 @@ export function DashboardView({ d }: { d: DashboardData }) {
     { n: d.listings.counts.divergent ?? 0, text: "anúncio(s) com estoque diferente da ADS", href: "/anuncios/vinculacao?filter=divergent", tone: "warn" },
     { n: d.listings.counts.price_divergent ?? 0, text: "anúncio(s) com preço diferente da ADS", href: "/anuncios/vinculacao?filter=price_divergent", tone: "warn" },
     { n: d.listings.counts.unmapped ?? 0, text: "anúncio(s) sem vínculo com produto da ADS", href: "/anuncios/vinculacao?filter=unmapped", tone: "warn" },
-    { n: d.stock.problemsToday, text: "atualização(ões) de estoque com falha hoje", href: "/anuncios/vinculacao", tone: "danger" },
     { n: d.events.failed, text: "notificação(ões) do ML com falha nas últimas 24 h", href: "/configuracoes/integracoes/mercadolivre/monitoramento?status=FAILED", tone: "danger" },
   ].filter((a) => a.n > 0);
 
@@ -58,6 +57,19 @@ export function DashboardView({ d }: { d: DashboardData }) {
     .sort((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime())
     .slice(0, 8);
 
+  // Alertas de estoque (topo): vermelho = risco de vender sem ter ou atualização que falhou; amarelo = dado velho.
+  const ml = d.stockAlerts.ml;
+  const ns = d.stockAlerts.nuvemshop;
+  const stockAlerts = [
+    { n: ml.aboveAds, text: "anúncio(s) do Mercado Livre com estoque ACIMA da ADS — risco de vender sem ter", href: "/anuncios/vinculacao?filter=above_ads", tone: "danger" },
+    { n: ns?.stockAbove ?? 0, text: "variante(s) da Nuvemshop com estoque ACIMA da ADS — risco de vender sem ter", href: "/nuvemshop/produtos/vinculacao?filter=stock_above", tone: "danger" },
+    { n: ml.syncFailed, text: "anúncio(s) do Mercado Livre com falha ao atualizar estoque ou preço (últimas 24 h)", href: "/anuncios/vinculacao?filter=sync_failed", tone: "danger" },
+    { n: ns?.writeFailed ?? 0, text: "variante(s) da Nuvemshop com falha ao gravar estoque ou preço (últimas 24 h)", href: "/nuvemshop/produtos/vinculacao?filter=write_failed", tone: "danger" },
+    { n: ml.adsStale, text: "anúncio(s) do Mercado Livre com saldo da ADS sem atualização há mais de 24 h", href: "/anuncios/vinculacao?filter=ads_stale", tone: "warn" },
+    { n: ns?.adsStale ?? 0, text: "variante(s) da Nuvemshop com saldo da ADS sem atualização há mais de 24 h", href: "/nuvemshop/produtos/vinculacao?filter=ads_stale", tone: "warn" },
+  ].filter((a) => a.n > 0);
+  const critical = stockAlerts.some((a) => a.tone === "danger");
+
   const conn = d.connection;
   const auto = d.automation;
 
@@ -81,6 +93,24 @@ export function DashboardView({ d }: { d: DashboardData }) {
         <span className={`chip ${auto.stock.active ? "ok" : ""}`}>Estoque automático: {auto.stock.active ? `a cada ${auto.stock.intervalMin} min` : "desligado"}</span>
         <span className={`chip ${auto.price.active ? "ok" : ""}`}>Preço automático: {auto.price.active ? `a cada ${auto.price.intervalMin} min` : "desligado"}</span>
         <span className="chip">Último ciclo: {d.lastTickAt ? formatDateTime(d.lastTickAt) : "—"}</span>
+      </section>
+
+      <section className={`card dash-stock-alerts ${stockAlerts.length ? (critical ? "danger" : "warn") : "ok"}`} aria-labelledby="dash-stock-alerts">
+        <h2 id="dash-stock-alerts">Alertas de estoque</h2>
+        {stockAlerts.length ? (
+          <ul className="dash-list">
+            {stockAlerts.map((a) => (
+              <li key={a.href}>
+                <a href={a.href}>
+                  <span className={`chip ${a.tone}`}>{int(a.n)}</span>
+                  <span>{a.text}</span>
+                </a>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="muted">Nenhum alerta: estoques do Mercado Livre{ns ? " e da Nuvemshop" : ""} sem excesso sobre a ADS, sem falhas de atualização e com saldo da ADS atualizado.</p>
+        )}
       </section>
 
       <section className="dash-kpis" aria-label="Indicadores">
