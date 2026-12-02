@@ -31,6 +31,7 @@ export async function createTestDatabase(): Promise<{ db: PGlite; sql: Sql }> {
 }
 
 const TABLES = [
+  "ads_auto_send_results",
   "nuvemshop_write_attempts",
   "nuvemshop_write_jobs",
   "nuvemshop_sync_items",

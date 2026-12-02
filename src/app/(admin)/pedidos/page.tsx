@@ -58,7 +58,7 @@ export default async function PedidosPage({ searchParams }: { searchParams: Prom
           Configuração comercial ADS
         </a>
         <a className="btn btn-secondary btn-sm" href="/pedidos/envio-automatico">
-          Envio automático (simulação)
+          Envio automático
         </a>
       </div>
       <nav className="toolbar" aria-label="Preparação para ADS" style={{ marginBottom: 12 }}>
