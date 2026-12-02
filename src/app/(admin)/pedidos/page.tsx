@@ -57,6 +57,9 @@ export default async function PedidosPage({ searchParams }: { searchParams: Prom
         <a className="btn btn-secondary btn-sm" href="/configuracoes/pedidos-ads">
           Configuração comercial ADS
         </a>
+        <a className="btn btn-secondary btn-sm" href="/pedidos/envio-automatico">
+          Envio automático (simulação)
+        </a>
       </div>
       <nav className="toolbar" aria-label="Preparação para ADS" style={{ marginBottom: 12 }}>
         <a href="/pedidos" className={`btn btn-sm ${!adsStatus ? "btn-primary" : "btn-secondary"}`}>

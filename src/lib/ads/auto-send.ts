@@ -1,0 +1,337 @@
+import "server-only";
+import { z } from "zod";
+import { logger } from "../logger";
+import { fetchOrderBilling, getOrderBilling, validDocument, type StoredBilling } from "../marketplace/billing";
+import { submissionJoin } from "../marketplace/orders";
+import { buildNsAdsOrder, getNsBilling, lookupNsCustomer, nsCustomerContext, refreshNsOrderForAds } from "../nuvemshop/ads-orders";
+import { clientForConnectedStore, getConnectedStore } from "../nuvemshop/store";
+import type { Sql } from "../sql";
+import { getStockSettings } from "../stock/settings";
+import { adsEnvironment } from "./client";
+import { getAdsOrderSettings, type AdsOrderSettings, type SalesChannel } from "./commercial";
+import { buildCustomerDraft, getAdsCustomer, lookupAdsCustomer, type AdsCustomer, type CustomerDraft } from "./customers";
+import { adsHoursState } from "./hours";
+import { resolveOrderGroup } from "./order-group";
+import { buildAdsOrder, type Issue } from "./order-payload";
+
+/**
+ * Envio automático de pedidos à ADS — fase de SIMULAÇÃO (02/12/2026).
+ *
+ * Para cada pedido pago e ainda não enviado (Mercado Livre e Nuvemshop), faz o mesmo caminho do envio manual, só
+ * com leituras: dados fiscais do comprador (ML / Nuvemshop), cliente na ADS (GET), montagem e validação do pedido.
+ * Registra em ads_auto_send_results o que o envio automático faria. NUNCA cadastra cliente nem envia pedido: o modo
+ * de envio real ainda não existe; vem depois de o operador conferir a simulação contra os pedidos lançados.
+ */
+
+export const AUTO_SEND_MODES = ["OFF", "SIMULATE"] as const;
+export type AutoSendMode = (typeof AUTO_SEND_MODES)[number];
+export type AutoSendDecision = "WOULD_SEND" | "WOULD_CREATE_CUSTOMER" | "BLOCKED" | "ERROR";
+
+const channelSchema = z.object({ mode: z.enum(AUTO_SEND_MODES) });
+const settingsSchema = z.object({
+  mercadolivre: channelSchema.default({ mode: "OFF" }),
+  nuvemshop: channelSchema.default({ mode: "OFF" }),
+  /** Espera depois da criação do pedido: o ML junta o carrinho (pack) e cancelamentos imediatos não viram envio. */
+  delayMinutes: z.number().int().min(0).max(1440).default(15),
+  /** Pedidos avaliados por canal em cada tick (cada um consulta o ML/Nuvemshop e a ADS). */
+  maxPerTick: z.number().int().min(1).max(50).default(10),
+  /** Só pedidos criados nos últimos N dias. */
+  lookbackDays: z.number().int().min(1).max(30).default(3),
+});
+export type AutoSendSettings = z.infer<typeof settingsSchema>;
+
+export const autoSendPatchSchema = z
+  .object({
+    mercadolivre: channelSchema.optional(),
+    nuvemshop: channelSchema.optional(),
+    delayMinutes: z.number().int().min(0).max(1440).optional(),
+    maxPerTick: z.number().int().min(1).max(50).optional(),
+    lookbackDays: z.number().int().min(1).max(30).optional(),
+  })
+  .strict();
+
+const KEY = "ads_auto_send";
+
+export async function getAutoSendSettings(sql: Sql): Promise<AutoSendSettings> {
+  const [row] = await sql.query<{ value: unknown }>(`SELECT value FROM app_settings WHERE key = $1`, [KEY]);
+  const parsed = settingsSchema.safeParse(row?.value ?? {});
+  return parsed.success ? parsed.data : settingsSchema.parse({});
+}
+
+export async function updateAutoSendSettings(sql: Sql, patch: z.infer<typeof autoSendPatchSchema>, actor: string): Promise<AutoSendSettings> {
+  const current = await getAutoSendSettings(sql);
+  const next = settingsSchema.parse({ ...current, ...patch });
+  await sql.execute(
+    `INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2::jsonb, now())
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+    [KEY, JSON.stringify(next)],
+  );
+  logger.info("Envio automático à ADS: configuração alterada", { actor, before: current, after: next });
+  return next;
+}
+
+interface Verdict {
+  decision: AutoSendDecision;
+  issues: Issue[];
+}
+
+/**
+ * O que o envio automático faria com o resultado da validação. Só sai sozinho o pedido sem nenhum bloqueio; o único
+ * bloqueio que o automático resolveria é o cliente inexistente na ADS, e só com o cadastro completo (inclusive o
+ * município pelo código IBGE) — senão, fica para o operador.
+ */
+export async function verdictOf(ok: boolean, issues: Issue[], customer: AdsCustomer | null, draft: () => Promise<CustomerDraft | null>): Promise<Verdict> {
+  if (ok) return { decision: "WOULD_SEND", issues };
+  const blocking = issues.filter((i) => i.blocking);
+  if (blocking.length && blocking.every((i) => i.code === "customer_not_identified") && customer?.status === "NOT_FOUND") {
+    const d = await draft().catch(() => null);
+    if (d && !d.missing.length && d.city) return { decision: "WOULD_CREATE_CUSTOMER", issues };
+    const missing = d ? [...d.missing, ...(d.city ? [] : ["município (código IBGE)"])] : [];
+    return {
+      decision: "BLOCKED",
+      issues: [...issues, { code: "customer_draft_incomplete", message: missing.length ? `Cadastro do cliente incompleto: ${missing.join(", ")}` : "Não foi possível montar o cadastro do cliente", blocking: true }],
+    };
+  }
+  return { decision: "BLOCKED", issues };
+}
+
+interface ResultRow {
+  channel: SalesChannel;
+  environment: string;
+  externalId: string;
+  orderRefs: string[];
+  label: string | null;
+  decision: AutoSendDecision;
+  issues: Issue[];
+  total: number | null;
+  customerStatus: string | null;
+}
+
+async function saveResult(sql: Sql, r: ResultRow): Promise<void> {
+  await sql.execute(
+    `INSERT INTO ads_auto_send_results (channel, environment, external_id, order_refs, order_label, mode, decision, issues, total, customer_status, evaluated_at)
+     VALUES ($1, $2, $3, $4::text[], $5, 'SIMULATE', $6, $7::jsonb, $8::numeric, $9, now())
+     ON CONFLICT (channel, environment, external_id) DO UPDATE SET order_refs = EXCLUDED.order_refs, order_label = EXCLUDED.order_label,
+       mode = EXCLUDED.mode, decision = EXCLUDED.decision, issues = EXCLUDED.issues, total = EXCLUDED.total,
+       customer_status = EXCLUDED.customer_status, evaluated_at = now()`,
+    [r.channel, r.environment, r.externalId, r.orderRefs, r.label, r.decision, JSON.stringify(r.issues), r.total, r.customerStatus],
+  );
+}
+
+/** Cliente já identificado no cache local; senão consulta a ADS (somente GET). */
+async function ensureCustomerLooked(sql: Sql, billing: StoredBilling | null, lookup: (doc: string) => Promise<unknown>): Promise<void> {
+  const doc = billing?.docNumber;
+  if (!doc || !validDocument(doc)) return;
+  const cached = await getAdsCustomer(sql, doc);
+  if (cached && (cached.status === "FOUND" || cached.status === "CREATED")) return;
+  await lookup(doc);
+}
+
+/**
+ * Reavaliação: pedido sem resultado; ou mudou depois da última avaliação; ou ficou bloqueado/com erro há mais de
+ * 30 min (o operador pode ter corrigido vínculo, configuração ou cliente). Aprovados ficam até o pedido mudar.
+ */
+const STALE_RESULT = (channel: string, refExpr: string, updatedExpr: string) => `NOT EXISTS (
+  SELECT 1 FROM ads_auto_send_results r WHERE r.channel = '${channel}' AND r.environment = $1 AND ${refExpr} = ANY(r.order_refs)
+    AND r.evaluated_at > ${updatedExpr}
+    AND (r.decision IN ('WOULD_SEND', 'WOULD_CREATE_CUSTOMER') OR r.evaluated_at > now() - interval '30 minutes'))`;
+
+async function mlCandidates(sql: Sql, env: string, s: AutoSendSettings): Promise<string[]> {
+  return (
+    await sql.query<{ id: string }>(
+      `SELECT o.id::text AS id FROM marketplace_order_inbox o ${submissionJoin("$1")}
+       WHERE sub.status IS NULL
+         AND o.ads_import_status IN ('READY_FOR_ADS', 'READY_FOR_MAPPING')
+         AND (o.order_status = 'paid' OR o.payment_status = 'approved')
+         AND COALESCE(o.order_status, '') NOT IN ('cancelled', 'invalid')
+         AND COALESCE(o.date_created, o.received_at) > now() - make_interval(days => $2::int)
+         AND COALESCE(o.date_created, o.received_at) < now() - make_interval(mins => $3::int)
+         AND ${STALE_RESULT("mercadolivre", "o.id::text", "o.updated_at")}
+       ORDER BY COALESCE(o.date_created, o.received_at), o.id LIMIT $4::int`,
+      [env, s.lookbackDays, s.delayMinutes, s.maxPerTick],
+    )
+  ).map((r) => r.id);
+}
+
+async function nsCandidates(sql: Sql, env: string, storeId: string, s: AutoSendSettings): Promise<string[]> {
+  return (
+    await sql.query<{ id: string }>(
+      `SELECT o.order_id::text AS id FROM nuvemshop_orders o
+       WHERE o.store_id = $5 AND o.payment_status = 'paid' AND COALESCE(o.status, '') <> 'cancelled' AND o.cancelled_at IS NULL
+         AND o.ads_confirmed_at IS NULL
+         AND NOT EXISTS (SELECT 1 FROM nuvemshop_ads_submissions x WHERE x.store_id = o.store_id AND x.order_id = o.order_id
+                         AND x.environment = $1 AND x.status IN ('SENT', 'SENDING', 'UNKNOWN'))
+         AND COALESCE(o.remote_created_at, o.created_at) > now() - make_interval(days => $2::int)
+         AND COALESCE(o.remote_created_at, o.created_at) < now() - make_interval(mins => $3::int)
+         AND ${STALE_RESULT("nuvemshop", "o.order_id::text", "o.updated_at")}
+       ORDER BY COALESCE(o.remote_created_at, o.created_at), o.order_id LIMIT $4::int`,
+      [env, s.lookbackDays, s.delayMinutes, s.maxPerTick, storeId],
+    )
+  ).map((r) => r.id);
+}
+
+async function evaluateMl(sql: Sql, env: string, id: string, settings: AdsOrderSettings | null): Promise<ResultRow> {
+  // O comprador e o cliente ficam no pedido principal do pack; a montagem resolve o pack a partir de qualquer membro.
+  const lead = (await resolveOrderGroup(sql, id, { verify: false })).leadId;
+  let billing = await getOrderBilling(sql, lead);
+  if (!billing) billing = await fetchOrderBilling(sql, lead);
+  await ensureCustomerLooked(sql, billing, (doc) => lookupAdsCustomer(sql, doc, lead));
+  const built = await buildAdsOrder(sql, id, { settings });
+  const v = await verdictOf(built.ok, built.issues, built.customer, () => (built.billing ? buildCustomerDraft(built.billing, settings, { sql, orderInboxId: lead }) : Promise.resolve(null)));
+  return {
+    channel: "mercadolivre",
+    environment: env,
+    externalId: built.externalId,
+    orderRefs: built.group.memberIds,
+    label: built.group.isPack ? built.group.packId : built.marketplaceOrderId,
+    decision: v.decision,
+    issues: v.issues,
+    total: built.totals.adsTotal,
+    customerStatus: built.customer?.status ?? null,
+  };
+}
+
+async function evaluateNs(sql: Sql, env: string, storeId: string, orderId: string, settings: AdsOrderSettings | null, client: () => Promise<Parameters<typeof refreshNsOrderForAds>[1]>): Promise<ResultRow> {
+  let billing = await getNsBilling(sql, storeId, orderId);
+  // Pedido que chegou pelo webhook não traz o comprador: lê o pedido completo na loja (o mesmo "Reler pedido").
+  if (!billing) billing = (await refreshNsOrderForAds(sql, await client(), storeId, orderId)).billing;
+  await ensureCustomerLooked(sql, billing, () => lookupNsCustomer(sql, storeId, orderId));
+  const built = await buildNsAdsOrder(sql, storeId, orderId, { settings });
+  const ctx = nsCustomerContext(sql, storeId, orderId);
+  const v = await verdictOf(built.ok, built.issues, built.customer, () =>
+    built.billing ? buildCustomerDraft(built.billing, settings, { sql, saveCity: ctx.saveCity, channelLabel: ctx.channelLabel }) : Promise.resolve(null),
+  );
+  return {
+    channel: "nuvemshop",
+    environment: env,
+    externalId: built.externalId,
+    orderRefs: [orderId],
+    label: built.number,
+    decision: v.decision,
+    issues: v.issues,
+    total: built.totals.adsTotal,
+    customerStatus: built.customer?.status ?? null,
+  };
+}
+
+function errorRow(channel: SalesChannel, env: string, ref: string, err: unknown): ResultRow {
+  const message = err instanceof Error ? err.message.slice(0, 300) : "Erro inesperado";
+  return {
+    channel,
+    environment: env,
+    // Sem idExterno (a montagem falhou antes): chave pelo pedido, substituída quando a avaliação passar.
+    externalId: `${channel === "mercadolivre" ? "inbox" : "ns"}:${ref}`,
+    orderRefs: [ref],
+    label: null,
+    decision: "ERROR",
+    issues: [{ code: "evaluation_error", message, blocking: true }],
+    total: null,
+    customerStatus: null,
+  };
+}
+
+export interface AutoSendTickResult {
+  ran: boolean;
+  reason: string | null;
+  evaluated: { mercadolivre: number; nuvemshop: number };
+}
+
+/** Chamado pelo agendador. Só roda com algum canal em simulação e dentro do horário da ADS (consulta clientes). */
+export async function runAdsAutoSend(sql: Sql, opts: { deadline: number }): Promise<AutoSendTickResult> {
+  const evaluated = { mercadolivre: 0, nuvemshop: 0 };
+  const s = await getAutoSendSettings(sql);
+  if (s.mercadolivre.mode === "OFF" && s.nuvemshop.mode === "OFF") return { ran: false, reason: "Envio automático desligado", evaluated };
+  let env: string;
+  try {
+    env = adsEnvironment().environment;
+  } catch {
+    return { ran: false, reason: "ADS não configurada", evaluated };
+  }
+  const hours = adsHoursState(await getStockSettings(sql));
+  if (!hours.open) return { ran: false, reason: hours.reason, evaluated };
+  const timeLeft = () => opts.deadline - Date.now();
+
+  if (s.mercadolivre.mode === "SIMULATE") {
+    const settings = await getAdsOrderSettings(sql, "mercadolivre");
+    for (const id of await mlCandidates(sql, env, s)) {
+      if (timeLeft() < 5_000) break;
+      const row = await evaluateMl(sql, env, id, settings).catch((err) => errorRow("mercadolivre", env, id, err));
+      await clearErrorRow(sql, row, id);
+      await saveResult(sql, row);
+      evaluated.mercadolivre++;
+    }
+  }
+  if (s.nuvemshop.mode === "SIMULATE" && timeLeft() > 5_000) {
+    const store = await getConnectedStore(sql).catch(() => null);
+    if (store?.connectionStatus === "ACTIVE") {
+      const settings = await getAdsOrderSettings(sql, "nuvemshop");
+      let conn: Awaited<ReturnType<typeof clientForConnectedStore>> | null = null;
+      const client = async () => (conn ??= await clientForConnectedStore(sql)).client;
+      for (const orderId of await nsCandidates(sql, env, store.storeId, s)) {
+        if (timeLeft() < 5_000) break;
+        const row = await evaluateNs(sql, env, store.storeId, orderId, settings, client).catch((err) => errorRow("nuvemshop", env, orderId, err));
+        await clearErrorRow(sql, row, orderId);
+        await saveResult(sql, row);
+        evaluated.nuvemshop++;
+      }
+    }
+  }
+  // Histórico curto: a simulação serve para conferir os pedidos recentes.
+  await sql.execute(`DELETE FROM ads_auto_send_results WHERE evaluated_at < now() - interval '30 days'`);
+  return { ran: true, reason: null, evaluated };
+}
+
+/** Avaliação que passou depois de um erro: remove a linha de erro (chave provisória) do mesmo pedido. */
+async function clearErrorRow(sql: Sql, row: ResultRow, ref: string): Promise<void> {
+  if (row.decision === "ERROR") return;
+  await sql.execute(`DELETE FROM ads_auto_send_results WHERE channel = $1 AND environment = $2 AND decision = 'ERROR' AND external_id = $3`, [
+    row.channel,
+    row.environment,
+    `${row.channel === "mercadolivre" ? "inbox" : "ns"}:${ref}`,
+  ]);
+}
+
+export interface AutoSendResultView {
+  channel: SalesChannel;
+  externalId: string;
+  orderRefs: string[];
+  label: string | null;
+  decision: AutoSendDecision;
+  issues: Issue[];
+  total: string | null;
+  customerStatus: string | null;
+  evaluatedAt: Date;
+  /** Envio que existe hoje para o pedido (feito à mão depois da simulação, por exemplo). */
+  sentStatus: string | null;
+  adsPedidoId: number | null;
+}
+
+/** Resultados da simulação (mais recentes primeiro), com o envio real que existir para o mesmo pedido. */
+export async function listAutoSendResults(sql: Sql, opts: { channel?: SalesChannel; decision?: AutoSendDecision; limit?: number } = {}) {
+  let env: string | null = null;
+  try {
+    env = adsEnvironment().environment;
+  } catch {
+    /* ADS não configurada: lista vazia */
+  }
+  const rows = await sql.query<AutoSendResultView>(
+    `SELECT r.channel, r.external_id AS "externalId", r.order_refs AS "orderRefs", r.order_label AS label, r.decision, r.issues,
+            r.total::text AS total, r.customer_status AS "customerStatus", r.evaluated_at AS "evaluatedAt",
+            COALESCE(ml.status, ns.status) AS "sentStatus", COALESCE(ml.ads_pedido_id, ns.ads_pedido_id) AS "adsPedidoId"
+     FROM ads_auto_send_results r
+     LEFT JOIN LATERAL (SELECT s.status, s.ads_pedido_id FROM ads_order_submissions s
+                        WHERE r.channel = 'mercadolivre' AND s.environment = r.environment AND s.status IN ('SENT', 'SENDING', 'UNKNOWN')
+                          AND s.order_id::text = ANY(r.order_refs) ORDER BY s.created_at LIMIT 1) ml ON true
+     LEFT JOIN LATERAL (SELECT s.status, s.ads_pedido_id FROM nuvemshop_ads_submissions s
+                        WHERE r.channel = 'nuvemshop' AND s.environment = r.environment AND s.status IN ('SENT', 'SENDING', 'UNKNOWN')
+                          AND s.order_id::text = ANY(r.order_refs) ORDER BY s.created_at LIMIT 1) ns ON true
+     WHERE r.environment = $1 AND ($2::text IS NULL OR r.channel = $2) AND ($3::text IS NULL OR r.decision = $3)
+     ORDER BY r.evaluated_at DESC LIMIT $4::int`,
+    [env, opts.channel ?? null, opts.decision ?? null, Math.min(500, opts.limit ?? 200)],
+  );
+  const counts = await sql.query<{ channel: SalesChannel; decision: AutoSendDecision; n: number }>(
+    `SELECT channel, decision, count(*)::int AS n FROM ads_auto_send_results WHERE environment = $1 GROUP BY 1, 2`,
+    [env],
+  );
+  return { environment: env, rows, counts };
+}

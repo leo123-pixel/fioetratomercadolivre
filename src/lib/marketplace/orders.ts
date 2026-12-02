@@ -419,7 +419,7 @@ function currentAdsEnvironment(): string | null {
  * Envio vigente que cobre o pedido `o` no ambiente $envParam: o do próprio pedido ou o do pack
  * inteiro (idExterno "P…", gravado no pedido principal). O envio avulso de OUTRO pedido do pack não conta.
  */
-const submissionJoin = (envParam: string) => `LEFT JOIN LATERAL (
+export const submissionJoin = (envParam: string) => `LEFT JOIN LATERAL (
     SELECT s.status, s.ads_pedido_id, s.ads_status FROM ads_order_submissions s
     WHERE s.environment = ${envParam}::text AND s.status IN ('SENDING', 'SENT', 'UNKNOWN')
       AND (s.order_id = o.id OR (o.pack_id IS NOT NULL AND s.external_id LIKE 'P%'
