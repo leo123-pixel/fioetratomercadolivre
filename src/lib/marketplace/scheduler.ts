@@ -98,8 +98,8 @@ const PRICE_RESERVE_MS = 60_000;
 const NUVEMSHOP_RESERVE_MS = 100_000;
 /** Tempo máximo da retenção do histórico por tick. */
 const RETENTION_BUDGET_MS = 20_000;
-/** Simulação do envio de pedidos à ADS: cada pedido consulta ML/Nuvemshop e a ADS (~1–3 s). */
-const AUTO_SEND_BUDGET_MS = 20_000;
+/** Envio automático de pedidos à ADS: cada pedido consulta ML/Nuvemshop e a ADS; cada envio leva ~3–5 s. */
+const AUTO_SEND_BUDGET_MS = 45_000;
 /** Releitura automática da lista de anúncios da conta (inventário usado por estoque e preço). */
 const INVENTORY_REFRESH_MIN = 60;
 const INVENTORY_BUDGET_MS = 45_000;
