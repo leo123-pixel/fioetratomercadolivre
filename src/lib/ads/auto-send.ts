@@ -1,31 +1,48 @@
 import "server-only";
 import { z } from "zod";
 import { logger } from "../logger";
+import { raiseAlert } from "../marketplace/alerts";
 import { fetchOrderBilling, getOrderBilling, validDocument, type StoredBilling } from "../marketplace/billing";
 import { submissionJoin } from "../marketplace/orders";
-import { buildNsAdsOrder, getNsBilling, lookupNsCustomer, nsCustomerContext, refreshNsOrderForAds } from "../nuvemshop/ads-orders";
+import { buildNsAdsOrder, getNsBilling, lookupNsCustomer, nsCustomerContext, refreshNsOrderForAds, sendNsOrderToAds } from "../nuvemshop/ads-orders";
 import { clientForConnectedStore, getConnectedStore } from "../nuvemshop/store";
 import type { Sql } from "../sql";
 import { getStockSettings } from "../stock/settings";
-import { adsEnvironment } from "./client";
+import { AdsWriteBlockedError, adsEnvironment } from "./client";
 import { getAdsOrderSettings, type AdsOrderSettings, type SalesChannel } from "./commercial";
-import { buildCustomerDraft, getAdsCustomer, lookupAdsCustomer, type AdsCustomer, type CustomerDraft } from "./customers";
+import { buildCustomerDraft, createAdsCustomer, createAdsCustomerFromBilling, getAdsCustomer, lookupAdsCustomer, type AdsCustomer, type CustomerDraft } from "./customers";
 import { adsHoursState } from "./hours";
 import { resolveOrderGroup } from "./order-group";
 import { buildAdsOrder, type Issue } from "./order-payload";
+import { sendOrderToAds, SubmissionError } from "./order-submission";
 
 /**
- * Envio automático de pedidos à ADS — fase de SIMULAÇÃO (02/12/2026).
- *
- * Para cada pedido pago e ainda não enviado (Mercado Livre e Nuvemshop), faz o mesmo caminho do envio manual, só
- * com leituras: dados fiscais do comprador (ML / Nuvemshop), cliente na ADS (GET), montagem e validação do pedido.
- * Registra em ads_auto_send_results o que o envio automático faria. NUNCA cadastra cliente nem envia pedido: o modo
- * de envio real ainda não existe; vem depois de o operador conferir a simulação contra os pedidos lançados.
+ * Envio automático de pedidos à ADS (Mercado Livre e Nuvemshop), por canal:
+ * - SIMULATE: para cada pedido pago e ainda não enviado, faz o caminho do envio manual só com leituras (dados fiscais
+ *   do comprador, cliente na ADS, montagem e validação) e registra o que faria. Em 02/12/2026 a simulação acertou os
+ *   8 pedidos do ML que o operador enviou à mão depois (mesmo total, mesmo cadastro de cliente).
+ * - SEND: além disso, envia de verdade os pedidos SEM NENHUM BLOQUEIO, com as mesmas funções do envio manual
+ *   (createAdsCustomer / sendOrderToAds / sendNsOrderToAds): mesma validação, mesmo hash do payload, consulta do
+ *   idExterno antes do POST (sem duplicar) e resultado incerto nunca reenviado. Bloqueados ficam para o operador.
+ *   Falha ou resultado incerto suspende os envios do canal naquele ciclo e gera alerta. Ligar exige confirmação.
  */
 
-export const AUTO_SEND_MODES = ["OFF", "SIMULATE"] as const;
+export const AUTO_SEND_MODES = ["OFF", "SIMULATE", "SEND"] as const;
 export type AutoSendMode = (typeof AUTO_SEND_MODES)[number];
-export type AutoSendDecision = "WOULD_SEND" | "WOULD_CREATE_CUSTOMER" | "BLOCKED" | "ERROR";
+export type AutoSendDecision = "WOULD_SEND" | "WOULD_CREATE_CUSTOMER" | "BLOCKED" | "ERROR" | "SENT" | "SEND_FAILED" | "SEND_UNKNOWN";
+/** Frase exigida para ligar o envio real de um canal. */
+export const AUTO_SEND_CONFIRMATION = "ENVIAR AUTOMATICAMENTE";
+const ACTOR = "system:auto-send";
+
+export class AutoSendError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "AutoSendError";
+  }
+}
 
 const channelSchema = z.object({ mode: z.enum(AUTO_SEND_MODES) });
 const settingsSchema = z.object({
@@ -37,6 +54,8 @@ const settingsSchema = z.object({
   maxPerTick: z.number().int().min(1).max(50).default(10),
   /** Só pedidos criados nos últimos N dias. */
   lookbackDays: z.number().int().min(1).max(30).default(3),
+  /** Envios reais por canal em cada tick (modo SEND); o resto fica para o próximo ciclo. */
+  maxSendsPerTick: z.number().int().min(1).max(20).default(5),
 });
 export type AutoSendSettings = z.infer<typeof settingsSchema>;
 
@@ -47,6 +66,9 @@ export const autoSendPatchSchema = z
     delayMinutes: z.number().int().min(0).max(1440).optional(),
     maxPerTick: z.number().int().min(1).max(50).optional(),
     lookbackDays: z.number().int().min(1).max(30).optional(),
+    maxSendsPerTick: z.number().int().min(1).max(20).optional(),
+    /** Obrigatória ao ligar o envio real (AUTO_SEND_CONFIRMATION). */
+    confirmation: z.string().max(60).optional(),
   })
   .strict();
 
@@ -60,7 +82,12 @@ export async function getAutoSendSettings(sql: Sql): Promise<AutoSendSettings> {
 
 export async function updateAutoSendSettings(sql: Sql, patch: z.infer<typeof autoSendPatchSchema>, actor: string): Promise<AutoSendSettings> {
   const current = await getAutoSendSettings(sql);
-  const next = settingsSchema.parse({ ...current, ...patch });
+  const { confirmation, ...changes } = patch;
+  const enabling = (["mercadolivre", "nuvemshop"] as const).filter((c) => changes[c]?.mode === "SEND" && current[c].mode !== "SEND");
+  if (enabling.length && confirmation?.trim().toUpperCase() !== AUTO_SEND_CONFIRMATION) {
+    throw new AutoSendError("confirmation_required", `Para ligar o envio real à ADS, digite ${AUTO_SEND_CONFIRMATION}`);
+  }
+  const next = settingsSchema.parse({ ...current, ...changes });
   await sql.execute(
     `INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2::jsonb, now())
      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
@@ -77,7 +104,7 @@ interface Verdict {
 
 /**
  * O que o envio automático faria com o resultado da validação. Só sai sozinho o pedido sem nenhum bloqueio; o único
- * bloqueio que o automático resolveria é o cliente inexistente na ADS, e só com o cadastro completo (inclusive o
+ * bloqueio que o automático resolve é o cliente inexistente na ADS, e só com o cadastro completo (inclusive o
  * município pelo código IBGE) — senão, fica para o operador.
  */
 export async function verdictOf(ok: boolean, issues: Issue[], customer: AdsCustomer | null, draft: () => Promise<CustomerDraft | null>): Promise<Verdict> {
@@ -101,20 +128,27 @@ interface ResultRow {
   externalId: string;
   orderRefs: string[];
   label: string | null;
+  /** SEND só quando o envio real foi tentado; avaliação (ou envio adiado) = SIMULATE. */
+  mode: "SIMULATE" | "SEND";
   decision: AutoSendDecision;
   issues: Issue[];
   total: number | null;
   customerStatus: string | null;
+  adsPedidoId?: number | null;
+  /** ML: pedido principal do pack (comprador, cliente e envio). */
+  lead?: string;
+  /** Nuvemshop: dados do comprador (cadastro do cliente). */
+  billing?: StoredBilling | null;
 }
 
 async function saveResult(sql: Sql, r: ResultRow): Promise<void> {
   await sql.execute(
-    `INSERT INTO ads_auto_send_results (channel, environment, external_id, order_refs, order_label, mode, decision, issues, total, customer_status, evaluated_at)
-     VALUES ($1, $2, $3, $4::text[], $5, 'SIMULATE', $6, $7::jsonb, $8::numeric, $9, now())
+    `INSERT INTO ads_auto_send_results (channel, environment, external_id, order_refs, order_label, mode, decision, issues, total, customer_status, ads_pedido_id, evaluated_at)
+     VALUES ($1, $2, $3, $4::text[], $5, $10, $6, $7::jsonb, $8::numeric, $9, $11::int, now())
      ON CONFLICT (channel, environment, external_id) DO UPDATE SET order_refs = EXCLUDED.order_refs, order_label = EXCLUDED.order_label,
        mode = EXCLUDED.mode, decision = EXCLUDED.decision, issues = EXCLUDED.issues, total = EXCLUDED.total,
-       customer_status = EXCLUDED.customer_status, evaluated_at = now()`,
-    [r.channel, r.environment, r.externalId, r.orderRefs, r.label, r.decision, JSON.stringify(r.issues), r.total, r.customerStatus],
+       customer_status = EXCLUDED.customer_status, ads_pedido_id = EXCLUDED.ads_pedido_id, evaluated_at = now()`,
+    [r.channel, r.environment, r.externalId, r.orderRefs, r.label, r.decision, JSON.stringify(r.issues), r.total, r.customerStatus, r.mode, r.adsPedidoId ?? null],
   );
 }
 
@@ -129,14 +163,20 @@ async function ensureCustomerLooked(sql: Sql, billing: StoredBilling | null, loo
 
 /**
  * Reavaliação: pedido sem resultado; ou mudou depois da última avaliação; ou ficou bloqueado/com erro há mais de
- * 30 min (o operador pode ter corrigido vínculo, configuração ou cliente). Aprovados ficam até o pedido mudar.
+ * 30 min (o operador pode ter corrigido vínculo, configuração ou cliente). Aprovados ficam até o pedido mudar, desde
+ * que avaliados no modo atual: ao ligar o envio real, os aprovados na simulação voltam para serem enviados. Envio com
+ * falha ou incerto não é repetido sozinho (o operador resolve pelo pedido).
  */
-const STALE_RESULT = (channel: string, refExpr: string, updatedExpr: string) => `NOT EXISTS (
+const STALE_RESULT = (channel: string, refExpr: string, updatedExpr: string, modeParam: string) => `NOT EXISTS (
   SELECT 1 FROM ads_auto_send_results r WHERE r.channel = '${channel}' AND r.environment = $1 AND ${refExpr} = ANY(r.order_refs)
     AND r.evaluated_at > ${updatedExpr}
-    AND (r.decision IN ('WOULD_SEND', 'WOULD_CREATE_CUSTOMER') OR r.evaluated_at > now() - interval '30 minutes'))`;
+    AND (r.decision IN ('SENT', 'SEND_FAILED', 'SEND_UNKNOWN')
+         OR (r.decision IN ('WOULD_SEND', 'WOULD_CREATE_CUSTOMER') AND r.mode = ${modeParam}::text)
+         OR (r.decision IN ('BLOCKED', 'ERROR') AND r.evaluated_at > now() - interval '30 minutes')))`;
 
-async function mlCandidates(sql: Sql, env: string, s: AutoSendSettings): Promise<string[]> {
+const resultMode = (mode: AutoSendMode) => (mode === "SEND" ? "SEND" : "SIMULATE");
+
+async function mlCandidates(sql: Sql, env: string, s: AutoSendSettings, mode: AutoSendMode): Promise<string[]> {
   return (
     await sql.query<{ id: string }>(
       `SELECT o.id::text AS id FROM marketplace_order_inbox o ${submissionJoin("$1")}
@@ -146,14 +186,14 @@ async function mlCandidates(sql: Sql, env: string, s: AutoSendSettings): Promise
          AND COALESCE(o.order_status, '') NOT IN ('cancelled', 'invalid')
          AND COALESCE(o.date_created, o.received_at) > now() - make_interval(days => $2::int)
          AND COALESCE(o.date_created, o.received_at) < now() - make_interval(mins => $3::int)
-         AND ${STALE_RESULT("mercadolivre", "o.id::text", "o.updated_at")}
+         AND ${STALE_RESULT("mercadolivre", "o.id::text", "o.updated_at", "$5")}
        ORDER BY COALESCE(o.date_created, o.received_at), o.id LIMIT $4::int`,
-      [env, s.lookbackDays, s.delayMinutes, s.maxPerTick],
+      [env, s.lookbackDays, s.delayMinutes, s.maxPerTick, resultMode(mode)],
     )
   ).map((r) => r.id);
 }
 
-async function nsCandidates(sql: Sql, env: string, storeId: string, s: AutoSendSettings): Promise<string[]> {
+async function nsCandidates(sql: Sql, env: string, storeId: string, s: AutoSendSettings, mode: AutoSendMode): Promise<string[]> {
   return (
     await sql.query<{ id: string }>(
       `SELECT o.order_id::text AS id FROM nuvemshop_orders o
@@ -163,9 +203,9 @@ async function nsCandidates(sql: Sql, env: string, storeId: string, s: AutoSendS
                          AND x.environment = $1 AND x.status IN ('SENT', 'SENDING', 'UNKNOWN'))
          AND COALESCE(o.remote_created_at, o.created_at) > now() - make_interval(days => $2::int)
          AND COALESCE(o.remote_created_at, o.created_at) < now() - make_interval(mins => $3::int)
-         AND ${STALE_RESULT("nuvemshop", "o.order_id::text", "o.updated_at")}
+         AND ${STALE_RESULT("nuvemshop", "o.order_id::text", "o.updated_at", "$6")}
        ORDER BY COALESCE(o.remote_created_at, o.created_at), o.order_id LIMIT $4::int`,
-      [env, s.lookbackDays, s.delayMinutes, s.maxPerTick, storeId],
+      [env, s.lookbackDays, s.delayMinutes, s.maxPerTick, storeId, resultMode(mode)],
     )
   ).map((r) => r.id);
 }
@@ -184,10 +224,12 @@ async function evaluateMl(sql: Sql, env: string, id: string, settings: AdsOrderS
     externalId: built.externalId,
     orderRefs: built.group.memberIds,
     label: built.group.isPack ? built.group.packId : built.marketplaceOrderId,
+    mode: "SIMULATE",
     decision: v.decision,
     issues: v.issues,
     total: built.totals.adsTotal,
     customerStatus: built.customer?.status ?? null,
+    lead,
   };
 }
 
@@ -207,10 +249,12 @@ async function evaluateNs(sql: Sql, env: string, storeId: string, orderId: strin
     externalId: built.externalId,
     orderRefs: [orderId],
     label: built.number,
+    mode: "SIMULATE",
     decision: v.decision,
     issues: v.issues,
     total: built.totals.adsTotal,
     customerStatus: built.customer?.status ?? null,
+    billing: built.billing,
   };
 }
 
@@ -223,6 +267,7 @@ function errorRow(channel: SalesChannel, env: string, ref: string, err: unknown)
     externalId: `${channel === "mercadolivre" ? "inbox" : "ns"}:${ref}`,
     orderRefs: [ref],
     label: null,
+    mode: "SIMULATE",
     decision: "ERROR",
     issues: [{ code: "evaluation_error", message, blocking: true }],
     total: null,
@@ -230,55 +275,163 @@ function errorRow(channel: SalesChannel, env: string, ref: string, err: unknown)
   };
 }
 
+/** Resultado do envio (a mesma submissão do envio manual) → decisão registrada. */
+function fromSubmission(row: ResultRow, sub: { status: string; adsPedidoId: number | null; lastError: string | null }): ResultRow {
+  if (sub.status === "SENT") return { ...row, mode: "SEND", decision: "SENT", adsPedidoId: sub.adsPedidoId };
+  if (sub.status === "FAILED") return { ...row, mode: "SEND", decision: "SEND_FAILED", issues: [...row.issues, { code: "send_failed", message: sub.lastError ?? "A ADS recusou o pedido", blocking: true }] };
+  return {
+    ...row,
+    mode: "SEND",
+    decision: "SEND_UNKNOWN",
+    issues: [...row.issues, { code: "send_unknown", message: sub.lastError ?? "Resultado do envio incerto: confira na ADS pelo idExterno (nunca é reenviado sozinho)", blocking: true }],
+  };
+}
+
+/** Erro lançado no envio real. Antes do POST (validação, payload mudou) = bloqueado; envio em andamento/incerto = incerto. */
+function sendErrorRow(row: ResultRow, err: unknown): ResultRow {
+  const message = err instanceof Error ? err.message.slice(0, 300) : "Erro inesperado";
+  if (err instanceof SubmissionError && (err.code === "needs_reconcile" || err.code === "in_progress")) {
+    return { ...row, mode: "SEND", decision: "SEND_UNKNOWN", issues: [...row.issues, { code: err.code, message, blocking: true }] };
+  }
+  if (err instanceof SubmissionError && (err.code === "not_valid" || err.code === "payload_changed" || err.code === "member_already_sent")) {
+    return { ...row, mode: "SEND", decision: "BLOCKED", issues: [...row.issues, { code: err.code, message, blocking: true }] };
+  }
+  return { ...row, mode: "SEND", decision: "ERROR", issues: [...row.issues, { code: err instanceof AdsWriteBlockedError ? "write_blocked" : "send_error", message, blocking: true }] };
+}
+
+/** Cliente inexistente: cadastra (mesma função do botão "Cadastrar cliente"). Não concluído = fica para o operador. */
+function customerFailed(row: ResultRow, c: AdsCustomer): ResultRow | null {
+  if (c.status === "CREATED" || c.status === "FOUND") return null;
+  return {
+    ...row,
+    mode: "SEND",
+    decision: "BLOCKED",
+    customerStatus: c.status,
+    issues: [...row.issues, { code: "customer_create_failed", message: `Cadastro do cliente na ADS não concluído: ${c.lastError ?? c.status}`, blocking: true }],
+  };
+}
+
+async function sendMl(sql: Sql, row: ResultRow, settings: AdsOrderSettings | null): Promise<ResultRow> {
+  const lead = row.lead!;
+  if (row.decision === "WOULD_CREATE_CUSTOMER") {
+    const failed = customerFailed(row, await createAdsCustomer(sql, lead, settings, ACTOR));
+    if (failed) return failed;
+  }
+  const built = await buildAdsOrder(sql, lead, { settings });
+  const customerStatus = built.customer?.status ?? row.customerStatus;
+  if (!built.ok || !built.payloadHash) return { ...row, mode: "SEND", decision: "BLOCKED", issues: built.issues, customerStatus };
+  return fromSubmission({ ...row, customerStatus }, await sendOrderToAds(sql, lead, { payloadHash: built.payloadHash, requestedBy: ACTOR }));
+}
+
+async function sendNs(sql: Sql, storeId: string, orderId: string, row: ResultRow, settings: AdsOrderSettings | null): Promise<ResultRow> {
+  if (row.decision === "WOULD_CREATE_CUSTOMER") {
+    const billing = row.billing ?? (await getNsBilling(sql, storeId, orderId));
+    const failed = customerFailed(row, await createAdsCustomerFromBilling(sql, billing, settings, ACTOR, nsCustomerContext(sql, storeId, orderId)));
+    if (failed) return failed;
+  }
+  const built = await buildNsAdsOrder(sql, storeId, orderId, { settings });
+  const customerStatus = built.customer?.status ?? row.customerStatus;
+  if (!built.ok || !built.payloadHash) return { ...row, mode: "SEND", decision: "BLOCKED", issues: built.issues, customerStatus };
+  return fromSubmission({ ...row, customerStatus }, await sendNsOrderToAds(sql, storeId, orderId, { payloadHash: built.payloadHash, requestedBy: ACTOR }));
+}
+
+const CHANNEL_LABEL: Record<SalesChannel, string> = { mercadolivre: "Mercado Livre", nuvemshop: "Nuvemshop" };
+
+/**
+ * Percorre os candidatos de um canal: avalia e, no modo SEND, envia os aprovados até o limite do ciclo. Uma falha ou
+ * resultado incerto suspende os envios do canal até o próximo ciclo (os demais só são avaliados) e gera alerta.
+ */
+async function runChannel(
+  sql: Sql,
+  channel: SalesChannel,
+  mode: AutoSendMode,
+  s: AutoSendSettings,
+  ids: string[],
+  timeLeft: () => number,
+  fns: { evaluate: (id: string) => Promise<ResultRow>; send: (id: string, row: ResultRow) => Promise<ResultRow>; error: (id: string, err: unknown) => ResultRow },
+): Promise<{ evaluated: number; sent: number }> {
+  let evaluated = 0;
+  let sent = 0;
+  let attempts = 0;
+  let halted = false;
+  for (const id of ids) {
+    if (timeLeft() < 5_000) break;
+    let row = await fns.evaluate(id).catch((err) => fns.error(id, err));
+    const approved = row.decision === "WOULD_SEND" || row.decision === "WOULD_CREATE_CUSTOMER";
+    // Envio adiado (limite do ciclo, pouco tempo ou envios suspensos): fica registrado como avaliação e volta no próximo ciclo.
+    if (mode === "SEND" && approved && !halted && attempts < s.maxSendsPerTick && timeLeft() > 15_000) {
+      attempts++;
+      const evaluatedRow = row;
+      row = await fns.send(id, evaluatedRow).catch((err) => sendErrorRow(evaluatedRow, err));
+      if (row.decision === "SENT") sent++;
+      else if (row.decision !== "BLOCKED") {
+        halted = true;
+        const why = row.issues.at(-1)?.message ?? row.decision;
+        await raiseAlert(sql, `ADS_AUTO_SEND_${row.decision}`, `Envio automático à ADS (${CHANNEL_LABEL[channel]}) interrompido no pedido ${row.label ?? id}: ${why}`, {
+          channel,
+          externalId: row.externalId,
+          decision: row.decision,
+        });
+      }
+    }
+    await clearErrorRow(sql, row, id);
+    await saveResult(sql, row);
+    evaluated++;
+  }
+  return { evaluated, sent };
+}
+
 export interface AutoSendTickResult {
   ran: boolean;
   reason: string | null;
   evaluated: { mercadolivre: number; nuvemshop: number };
+  sent: { mercadolivre: number; nuvemshop: number };
 }
 
-/** Chamado pelo agendador. Só roda com algum canal em simulação e dentro do horário da ADS (consulta clientes). */
+/** Chamado pelo agendador. Só roda com algum canal ligado e dentro do horário da ADS (consulta e grava na ADS). */
 export async function runAdsAutoSend(sql: Sql, opts: { deadline: number }): Promise<AutoSendTickResult> {
   const evaluated = { mercadolivre: 0, nuvemshop: 0 };
+  const sent = { mercadolivre: 0, nuvemshop: 0 };
   const s = await getAutoSendSettings(sql);
-  if (s.mercadolivre.mode === "OFF" && s.nuvemshop.mode === "OFF") return { ran: false, reason: "Envio automático desligado", evaluated };
+  if (s.mercadolivre.mode === "OFF" && s.nuvemshop.mode === "OFF") return { ran: false, reason: "Envio automático desligado", evaluated, sent };
   let env: string;
   try {
     env = adsEnvironment().environment;
   } catch {
-    return { ran: false, reason: "ADS não configurada", evaluated };
+    return { ran: false, reason: "ADS não configurada", evaluated, sent };
   }
   const hours = adsHoursState(await getStockSettings(sql));
-  if (!hours.open) return { ran: false, reason: hours.reason, evaluated };
+  if (!hours.open) return { ran: false, reason: hours.reason, evaluated, sent };
   const timeLeft = () => opts.deadline - Date.now();
 
-  if (s.mercadolivre.mode === "SIMULATE") {
+  if (s.mercadolivre.mode !== "OFF") {
     const settings = await getAdsOrderSettings(sql, "mercadolivre");
-    for (const id of await mlCandidates(sql, env, s)) {
-      if (timeLeft() < 5_000) break;
-      const row = await evaluateMl(sql, env, id, settings).catch((err) => errorRow("mercadolivre", env, id, err));
-      await clearErrorRow(sql, row, id);
-      await saveResult(sql, row);
-      evaluated.mercadolivre++;
-    }
+    const r = await runChannel(sql, "mercadolivre", s.mercadolivre.mode, s, await mlCandidates(sql, env, s, s.mercadolivre.mode), timeLeft, {
+      evaluate: (id) => evaluateMl(sql, env, id, settings),
+      send: (_id, row) => sendMl(sql, row, settings),
+      error: (id, err) => errorRow("mercadolivre", env, id, err),
+    });
+    evaluated.mercadolivre = r.evaluated;
+    sent.mercadolivre = r.sent;
   }
-  if (s.nuvemshop.mode === "SIMULATE" && timeLeft() > 5_000) {
+  if (s.nuvemshop.mode !== "OFF" && timeLeft() > 5_000) {
     const store = await getConnectedStore(sql).catch(() => null);
     if (store?.connectionStatus === "ACTIVE") {
       const settings = await getAdsOrderSettings(sql, "nuvemshop");
       let conn: Awaited<ReturnType<typeof clientForConnectedStore>> | null = null;
       const client = async () => (conn ??= await clientForConnectedStore(sql)).client;
-      for (const orderId of await nsCandidates(sql, env, store.storeId, s)) {
-        if (timeLeft() < 5_000) break;
-        const row = await evaluateNs(sql, env, store.storeId, orderId, settings, client).catch((err) => errorRow("nuvemshop", env, orderId, err));
-        await clearErrorRow(sql, row, orderId);
-        await saveResult(sql, row);
-        evaluated.nuvemshop++;
-      }
+      const r = await runChannel(sql, "nuvemshop", s.nuvemshop.mode, s, await nsCandidates(sql, env, store.storeId, s, s.nuvemshop.mode), timeLeft, {
+        evaluate: (id) => evaluateNs(sql, env, store.storeId, id, settings, client),
+        send: (id, row) => sendNs(sql, store.storeId, id, row, settings),
+        error: (id, err) => errorRow("nuvemshop", env, id, err),
+      });
+      evaluated.nuvemshop = r.evaluated;
+      sent.nuvemshop = r.sent;
     }
   }
-  // Histórico curto: a simulação serve para conferir os pedidos recentes.
+  // Histórico curto: serve para conferir os pedidos recentes (o envio em si fica nas tabelas de envio).
   await sql.execute(`DELETE FROM ads_auto_send_results WHERE evaluated_at < now() - interval '30 days'`);
-  return { ran: true, reason: null, evaluated };
+  return { ran: true, reason: null, evaluated, sent };
 }
 
 /** Avaliação que passou depois de um erro: remove a linha de erro (chave provisória) do mesmo pedido. */
@@ -296,17 +449,19 @@ export interface AutoSendResultView {
   externalId: string;
   orderRefs: string[];
   label: string | null;
+  mode: "SIMULATE" | "SEND";
   decision: AutoSendDecision;
   issues: Issue[];
   total: string | null;
   customerStatus: string | null;
   evaluatedAt: Date;
-  /** Envio que existe hoje para o pedido (feito à mão depois da simulação, por exemplo). */
+  /** Envio que existe hoje para o pedido (automático ou feito à mão depois da simulação). */
   sentStatus: string | null;
   adsPedidoId: number | null;
+  sentBy: string | null;
 }
 
-/** Resultados da simulação (mais recentes primeiro), com o envio real que existir para o mesmo pedido. */
+/** Resultados do envio automático (mais recentes primeiro), com o envio que existir para o mesmo pedido. */
 export async function listAutoSendResults(sql: Sql, opts: { channel?: SalesChannel; decision?: AutoSendDecision; limit?: number } = {}) {
   let env: string | null = null;
   try {
@@ -315,14 +470,15 @@ export async function listAutoSendResults(sql: Sql, opts: { channel?: SalesChann
     /* ADS não configurada: lista vazia */
   }
   const rows = await sql.query<AutoSendResultView>(
-    `SELECT r.channel, r.external_id AS "externalId", r.order_refs AS "orderRefs", r.order_label AS label, r.decision, r.issues,
+    `SELECT r.channel, r.external_id AS "externalId", r.order_refs AS "orderRefs", r.order_label AS label, r.mode, r.decision, r.issues,
             r.total::text AS total, r.customer_status AS "customerStatus", r.evaluated_at AS "evaluatedAt",
-            COALESCE(ml.status, ns.status) AS "sentStatus", COALESCE(ml.ads_pedido_id, ns.ads_pedido_id) AS "adsPedidoId"
+            COALESCE(ml.status, ns.status) AS "sentStatus", COALESCE(ml.ads_pedido_id, ns.ads_pedido_id, r.ads_pedido_id) AS "adsPedidoId",
+            COALESCE(ml.requested_by, ns.requested_by) AS "sentBy"
      FROM ads_auto_send_results r
-     LEFT JOIN LATERAL (SELECT s.status, s.ads_pedido_id FROM ads_order_submissions s
+     LEFT JOIN LATERAL (SELECT s.status, s.ads_pedido_id, s.requested_by FROM ads_order_submissions s
                         WHERE r.channel = 'mercadolivre' AND s.environment = r.environment AND s.status IN ('SENT', 'SENDING', 'UNKNOWN')
                           AND s.order_id::text = ANY(r.order_refs) ORDER BY s.created_at LIMIT 1) ml ON true
-     LEFT JOIN LATERAL (SELECT s.status, s.ads_pedido_id FROM nuvemshop_ads_submissions s
+     LEFT JOIN LATERAL (SELECT s.status, s.ads_pedido_id, s.requested_by FROM nuvemshop_ads_submissions s
                         WHERE r.channel = 'nuvemshop' AND s.environment = r.environment AND s.status IN ('SENT', 'SENDING', 'UNKNOWN')
                           AND s.order_id::text = ANY(r.order_refs) ORDER BY s.created_at LIMIT 1) ns ON true
      WHERE r.environment = $1 AND ($2::text IS NULL OR r.channel = $2) AND ($3::text IS NULL OR r.decision = $3)

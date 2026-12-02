@@ -4,8 +4,8 @@ import { useCallback, useEffect, useState } from "react";
 import { api, errorText } from "@/lib/client-api";
 
 type Channel = "mercadolivre" | "nuvemshop";
-type Decision = "WOULD_SEND" | "WOULD_CREATE_CUSTOMER" | "BLOCKED" | "ERROR";
-type Mode = "OFF" | "SIMULATE";
+type Decision = "WOULD_SEND" | "WOULD_CREATE_CUSTOMER" | "BLOCKED" | "ERROR" | "SENT" | "SEND_FAILED" | "SEND_UNKNOWN";
+type Mode = "OFF" | "SIMULATE" | "SEND";
 
 interface Settings {
   mercadolivre: { mode: Mode };
@@ -13,7 +13,10 @@ interface Settings {
   delayMinutes: number;
   maxPerTick: number;
   lookbackDays: number;
+  maxSendsPerTick: number;
 }
+
+const CONFIRMATION = "ENVIAR AUTOMATICAMENTE";
 
 interface Row {
   channel: Channel;
@@ -27,6 +30,7 @@ interface Row {
   evaluatedAt: string;
   sentStatus: string | null;
   adsPedidoId: number | null;
+  sentBy: string | null;
 }
 
 interface Data {
@@ -42,13 +46,20 @@ const DECISION: Record<Decision, { text: string; tone: string }> = {
   WOULD_SEND: { text: "enviaria", tone: "ok" },
   WOULD_CREATE_CUSTOMER: { text: "cadastraria o cliente e enviaria", tone: "info" },
   BLOCKED: { text: "bloqueado (envio manual)", tone: "warn" },
-  ERROR: { text: "erro na avaliação", tone: "danger" },
+  ERROR: { text: "erro", tone: "danger" },
+  SENT: { text: "enviado automaticamente", tone: "ok" },
+  SEND_FAILED: { text: "ADS recusou (envio manual)", tone: "danger" },
+  SEND_UNKNOWN: { text: "resultado incerto: conferir na ADS", tone: "danger" },
 };
+const SUMMARY: Decision[] = ["SENT", "WOULD_SEND", "WOULD_CREATE_CUSTOMER", "BLOCKED", "SEND_FAILED", "SEND_UNKNOWN", "ERROR"];
 
 const money = (v: string | null) => (v === null ? "—" : new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" }).format(Number(v)));
 const when = (v: string) => new Intl.DateTimeFormat("pt-BR", { dateStyle: "short", timeStyle: "short", timeZone: "America/Campo_Grande" }).format(new Date(v));
 const orderHref = (r: Row) => (r.channel === "mercadolivre" ? `/pedidos/${r.orderRefs[0]}` : `/nuvemshop/pedidos/${r.orderRefs[0]}`);
-const sentText = (r: Row) => (r.sentStatus ? `${r.sentStatus === "SENT" ? "enviado" : r.sentStatus.toLowerCase()}${r.adsPedidoId ? ` · ADS ${r.adsPedidoId}` : ""}` : null);
+const sentText = (r: Row) =>
+  r.sentStatus
+    ? `${r.sentStatus === "SENT" ? "enviado" : r.sentStatus.toLowerCase()}${r.adsPedidoId ? ` · ADS ${r.adsPedidoId}` : ""}${r.sentBy === "system:auto-send" ? " (automático)" : r.sentBy ? " (manual)" : ""}`
+    : null;
 
 /** Simulação do envio automático: liga por canal, ajusta espera/lote/janela e mostra o que seria enviado. */
 export function AutoSendPanel() {
@@ -71,7 +82,7 @@ export function AutoSendPanel() {
     void load();
   }, [load]);
 
-  const save = async (patch: Partial<Settings>) => {
+  const save = async (patch: Partial<Settings> & { confirmation?: string }) => {
     setBusy(true);
     setMsg(null);
     const r = await api<{ settings: Settings }>("/api/ads/auto-send", { method: "PATCH", body: patch });
@@ -84,7 +95,17 @@ export function AutoSendPanel() {
     await load();
   };
 
-  const numberField = (key: "delayMinutes" | "maxPerTick" | "lookbackDays", label: string, min: number, max: number) => (
+  /** Ligar o envio real pede a frase de confirmação (grava pedidos e clientes de verdade na ADS). */
+  const setMode = (c: Channel, mode: Mode) => {
+    if (mode !== "SEND") return void save({ [c]: { mode } });
+    const typed = window.prompt(
+      `Ligar o ENVIO REAL de pedidos do ${CHANNEL[c]} para a ADS (${data?.environment ?? "?"}): pedidos sem bloqueio serão enviados e clientes novos cadastrados automaticamente. Digite: ${CONFIRMATION}`,
+    );
+    if (!typed) return;
+    void save({ [c]: { mode }, confirmation: typed });
+  };
+
+  const numberField = (key: "delayMinutes" | "maxPerTick" | "lookbackDays" | "maxSendsPerTick", label: string, min: number, max: number) => (
     <label>
       {label}{" "}
       <input
@@ -109,23 +130,27 @@ export function AutoSendPanel() {
   return (
     <>
       <section className="card">
-        <h2>Simulação por canal</h2>
+        <h2>Modo por canal</h2>
         <p className="muted">
           A cada ciclo do agendador, dentro do horário da ADS, os pedidos pagos ainda não enviados passam pelo mesmo caminho do envio manual (dados do comprador, cliente na ADS,
-          montagem e validação), só com consultas. Nenhum cliente é cadastrado e nenhum pedido é enviado. Confira aqui se o resultado bate com o que vocês lançam.
+          montagem e validação). <strong>Simulação</strong>: só consultas, nada é gravado na ADS. <strong>Envio automático</strong>: os pedidos sem nenhum bloqueio são enviados
+          (e o cliente novo é cadastrado) com as mesmas travas do envio manual; bloqueados continuam para o envio manual. Uma recusa da ADS ou resultado incerto suspende os
+          envios do canal no ciclo e gera alerta no painel.
         </p>
         <div className="toolbar" style={{ flexWrap: "wrap", gap: 12 }}>
           {CHANNELS.map((c) => (
             <label key={c}>
               {CHANNEL[c]}{" "}
-              <select value={s[c].mode} disabled={busy} onChange={(e) => void save({ [c]: { mode: e.target.value as Mode } })}>
+              <select value={s[c].mode} disabled={busy} onChange={(e) => setMode(c, e.target.value as Mode)}>
                 <option value="OFF">Desligado</option>
                 <option value="SIMULATE">Simulação</option>
+                <option value="SEND">Envio automático</option>
               </select>
             </label>
           ))}
           {numberField("delayMinutes", "Esperar depois do pedido (min)", 0, 1440)}
-          {numberField("maxPerTick", "Pedidos por ciclo", 1, 50)}
+          {numberField("maxPerTick", "Pedidos avaliados por ciclo", 1, 50)}
+          {numberField("maxSendsPerTick", "Envios por ciclo", 1, 20)}
           {numberField("lookbackDays", "Pedidos dos últimos (dias)", 1, 30)}
         </div>
         {msg && <p className="muted">{msg}</p>}
@@ -138,20 +163,22 @@ export function AutoSendPanel() {
           <thead>
             <tr>
               <th>Canal</th>
-              <th className="num">Enviaria</th>
-              <th className="num">Cadastraria cliente e enviaria</th>
-              <th className="num">Bloqueado</th>
-              <th className="num">Erro</th>
+              {SUMMARY.map((d) => (
+                <th key={d} className="num">
+                  {DECISION[d].text}
+                </th>
+              ))}
             </tr>
           </thead>
           <tbody>
             {CHANNELS.map((c) => (
               <tr key={c}>
                 <td>{CHANNEL[c]}</td>
-                <td className="num">{count(c, "WOULD_SEND")}</td>
-                <td className="num">{count(c, "WOULD_CREATE_CUSTOMER")}</td>
-                <td className="num">{count(c, "BLOCKED")}</td>
-                <td className="num">{count(c, "ERROR")}</td>
+                {SUMMARY.map((d) => (
+                  <td key={d} className="num">
+                    {count(c, d)}
+                  </td>
+                ))}
               </tr>
             ))}
           </tbody>

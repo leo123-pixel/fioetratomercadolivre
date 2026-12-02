@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GET as settingsGet, PUT as settingsPut } from "@/app/api/ads/order-settings/route";
 import { GET as nsAdsGet, POST as nsAdsPost } from "@/app/api/nuvemshop/orders/[orderId]/ads/route";
 import { GET as nsOrdersGet } from "@/app/api/nuvemshop/orders/route";
-import { runAdsAutoSend, updateAutoSendSettings } from "@/lib/ads/auto-send";
+import { AUTO_SEND_CONFIRMATION, runAdsAutoSend, updateAutoSendSettings } from "@/lib/ads/auto-send";
 import { getAdsOrderSettings, settingsKey, type AdsOrderSettings } from "@/lib/ads/commercial";
 import { updateInventorySettings } from "@/lib/inventory/settings";
 import { NuvemshopApiError, resetNuvemshopThrottleForTests } from "@/lib/nuvemshop/client";
@@ -522,5 +522,23 @@ describe("envio automático à ADS (simulação, Nuvemshop)", () => {
     expect(row.decision).toBe("BLOCKED");
     expect(row.issues.map((i) => i.code)).toContain("unmapped_items");
     expect(ads.posts).toHaveLength(0);
+  });
+});
+
+describe("envio automático à ADS (envio real, Nuvemshop)", () => {
+  it("pedido pago: relê o comprador, envia com idExterno N e não duplica", async () => {
+    await ready();
+    process.env.ADS_API_BASE_URL = HOM;
+    await sql().execute(`UPDATE nuvemshop_orders SET remote_created_at = now() - interval '1 hour'`);
+    await updateAutoSendSettings(sql(), { nuvemshop: { mode: "SEND" }, delayMinutes: 0, confirmation: AUTO_SEND_CONFIRMATION }, ACTOR);
+    const r = await runAdsAutoSend(sql(), { deadline: Date.now() + 120_000 });
+    expect(r.sent.nuvemshop).toBe(1);
+    expect(ads.posts.filter((p) => p.path === "pedidos")).toHaveLength(1);
+    const [sub] = await sql().query<{ status: string; ext: string; by: string }>(
+      `SELECT status, external_id AS ext, requested_by AS by FROM nuvemshop_ads_submissions`,
+    );
+    expect(sub).toMatchObject({ status: "SENT", ext: "N5001", by: "system:auto-send" });
+    await runAdsAutoSend(sql(), { deadline: Date.now() + 120_000 });
+    expect(ads.posts.filter((p) => p.path === "pedidos")).toHaveLength(1);
   });
 });

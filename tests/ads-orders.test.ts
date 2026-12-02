@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { GET as adsStateRoute, POST as adsActionRoute } from "@/app/api/orders/[id]/ads/route";
 import { POST as mappingsRoute } from "@/app/api/mappings/route";
-import { getAutoSendSettings, runAdsAutoSend, updateAutoSendSettings } from "@/lib/ads/auto-send";
+import { AUTO_SEND_CONFIRMATION, getAutoSendSettings, runAdsAutoSend, updateAutoSendSettings } from "@/lib/ads/auto-send";
 import { AdsWriteBlockedError } from "@/lib/ads/client";
 import { saveAdsOrderSettings, settingsKey, type AdsOrderSettings } from "@/lib/ads/commercial";
 import { createAdsCustomer, lookupAdsCustomer } from "@/lib/ads/customers";
@@ -983,5 +983,111 @@ describe("envio automático à ADS (simulação)", () => {
     await simulate();
     expect((await results())[0].decision).toBe("WOULD_SEND");
     expect(w.adsPosts).toHaveLength(0);
+  });
+});
+
+describe("envio automático à ADS (envio real)", () => {
+  const send = async (over: Record<string, unknown> = {}) => {
+    await updateAutoSendSettings(t.sql(), { mercadolivre: { mode: "SEND" }, delayMinutes: 0, confirmation: AUTO_SEND_CONFIRMATION, ...over }, "admin:test");
+    return runAdsAutoSend(t.sql(), { deadline: Date.now() + 120_000 });
+  };
+  const results = () =>
+    t.sql().query<{ decision: string; mode: string; pedido: number | null; issues: { code: string }[] }>(
+      `SELECT decision, mode, ads_pedido_id AS pedido, issues FROM ads_auto_send_results ORDER BY id`,
+    );
+  const recent = (id: string) => t.sql().execute(`UPDATE marketplace_order_inbox SET date_created = now() - interval '1 hour' WHERE id = $1::bigint`, [id]);
+  const posts = (w: World, path: string) => w.adsPosts.filter((p) => p.path === path);
+
+  it("ligar o envio real exige a frase de confirmação", async () => {
+    await expect(updateAutoSendSettings(t.sql(), { mercadolivre: { mode: "SEND" } }, "admin:test")).rejects.toMatchObject({ code: "confirmation_required" });
+    await expect(updateAutoSendSettings(t.sql(), { mercadolivre: { mode: "SEND" }, confirmation: "sim" }, "admin:test")).rejects.toMatchObject({ code: "confirmation_required" });
+    expect((await getAutoSendSettings(t.sql())).mercadolivre.mode).toBe("OFF");
+    await updateAutoSendSettings(t.sql(), { mercadolivre: { mode: "SEND" }, confirmation: "enviar automaticamente" }, "admin:test");
+    expect((await getAutoSendSettings(t.sql())).mercadolivre.mode).toBe("SEND");
+    // Já ligado: mudar outro parâmetro não pede a frase de novo.
+    await updateAutoSendSettings(t.sql(), { maxSendsPerTick: 3 }, "admin:test");
+  });
+
+  it("pedido pronto: envia sozinho (mesma submissão do envio manual) e não duplica no ciclo seguinte", async () => {
+    const w = mockWorld();
+    useHomologation();
+    const id = await readyOrder(w);
+    await recent(id);
+    const r = await send();
+    expect(r.sent.mercadolivre).toBe(1);
+    expect(posts(w, "pedidos")).toHaveLength(1);
+    expect((await results())[0]).toMatchObject({ decision: "SENT", mode: "SEND" });
+    const [sub] = await t.sql().query<{ status: string; by: string; pedido: number }>(
+      `SELECT status, requested_by AS by, ads_pedido_id AS pedido FROM ads_order_submissions`,
+    );
+    expect(sub).toMatchObject({ status: "SENT", by: "system:auto-send" });
+    expect((await results())[0].pedido).toBe(sub.pedido);
+    expect((await send()).evaluated.mercadolivre).toBe(0);
+    expect(posts(w, "pedidos")).toHaveLength(1);
+  });
+
+  it("cliente novo: cadastra e envia; aprovados na simulação são enviados ao ligar o envio real", async () => {
+    const w = mockWorld();
+    useHomologation();
+    const id = await readyOrder(w);
+    w.clientes.length = 0;
+    await t.sql().execute(`DELETE FROM ads_customers`);
+    await recent(id);
+    await updateAutoSendSettings(t.sql(), { mercadolivre: { mode: "SIMULATE" }, delayMinutes: 0 }, "admin:test");
+    await runAdsAutoSend(t.sql(), { deadline: Date.now() + 60_000 });
+    expect((await results())[0].decision).toBe("WOULD_CREATE_CUSTOMER");
+    expect(w.adsPosts).toHaveLength(0);
+    await send();
+    expect(posts(w, "clientes")).toHaveLength(1);
+    expect(posts(w, "pedidos")).toHaveLength(1);
+    expect((await results())[0]).toMatchObject({ decision: "SENT" });
+  });
+
+  it("ADS recusa: registra a falha, interrompe os envios do ciclo, alerta e não reenvia sozinho", async () => {
+    const w = mockWorld();
+    useHomologation();
+    const a = await readyOrder(w, "2000019348156016");
+    const b = await readyOrder(w, "2000019348156017");
+    await recent(a);
+    await recent(b);
+    w.postMode.push("400");
+    await send();
+    expect(posts(w, "pedidos")).toHaveLength(1); // o segundo não foi tentado neste ciclo
+    const rows = await results();
+    expect(rows.map((x) => x.decision).sort()).toEqual(["SEND_FAILED", "WOULD_SEND"]);
+    const [alert] = await t.sql().query<{ value: { code: string } }>(`SELECT value FROM app_settings WHERE key = 'meli_last_alert'`);
+    expect(alert.value.code).toBe("ADS_AUTO_SEND_SEND_FAILED");
+    // Ciclo seguinte: o recusado não é repetido; o outro é enviado.
+    await send();
+    expect(posts(w, "pedidos")).toHaveLength(2);
+    expect((await results()).map((x) => x.decision).sort()).toEqual(["SEND_FAILED", "SENT"]);
+  });
+
+  it("timeout na ADS: resultado incerto, alerta e nunca é reenviado sozinho", async () => {
+    const w = mockWorld();
+    useHomologation();
+    const id = await readyOrder(w);
+    await recent(id);
+    w.postMode.push("timeout");
+    await send();
+    expect((await results())[0]).toMatchObject({ decision: "SEND_UNKNOWN" });
+    const [alert] = await t.sql().query<{ value: { code: string } }>(`SELECT value FROM app_settings WHERE key = 'meli_last_alert'`);
+    expect(alert.value.code).toBe("ADS_AUTO_SEND_SEND_UNKNOWN");
+    await send();
+    await send();
+    expect(posts(w, "pedidos")).toHaveLength(1);
+  });
+
+  it("limite de envios por ciclo: o excedente fica para o ciclo seguinte", async () => {
+    const w = mockWorld();
+    useHomologation();
+    const a = await readyOrder(w, "2000019348156016");
+    const b = await readyOrder(w, "2000019348156017");
+    await recent(a);
+    await recent(b);
+    expect((await send({ maxSendsPerTick: 1 })).sent.mercadolivre).toBe(1);
+    expect(posts(w, "pedidos")).toHaveLength(1);
+    expect((await send({ maxSendsPerTick: 1 })).sent.mercadolivre).toBe(1);
+    expect(posts(w, "pedidos")).toHaveLength(2);
   });
 });

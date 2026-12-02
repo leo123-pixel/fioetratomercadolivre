@@ -1,8 +1,8 @@
 import { z } from "zod";
 import { adminHandler } from "@/lib/api";
-import { autoSendPatchSchema, getAutoSendSettings, listAutoSendResults, updateAutoSendSettings, type AutoSendDecision } from "@/lib/ads/auto-send";
+import { AutoSendError, autoSendPatchSchema, getAutoSendSettings, listAutoSendResults, updateAutoSendSettings, type AutoSendDecision } from "@/lib/ads/auto-send";
 import { getAdminSession } from "@/lib/auth/admin";
-import { jsonNoStore } from "@/lib/http";
+import { errorJson, jsonNoStore } from "@/lib/http";
 import { requesterFromSession } from "@/lib/publish/service";
 import { getSql } from "@/lib/sql";
 import { parseJsonBody } from "@/lib/validation";
@@ -12,10 +12,10 @@ export const dynamic = "force-dynamic";
 
 const query = z.object({
   channel: z.enum(["mercadolivre", "nuvemshop"]).optional(),
-  decision: z.enum(["WOULD_SEND", "WOULD_CREATE_CUSTOMER", "BLOCKED", "ERROR"]).optional(),
+  decision: z.enum(["WOULD_SEND", "WOULD_CREATE_CUSTOMER", "BLOCKED", "ERROR", "SENT", "SEND_FAILED", "SEND_UNKNOWN"]).optional(),
 });
 
-/** GET /api/ads/auto-send — configuração do envio automático e resultados da simulação (?channel, ?decision). */
+/** GET /api/ads/auto-send — configuração do envio automático e resultados (?channel, ?decision). */
 export const GET = adminHandler(
   async (req) => {
     const q = query.safeParse(Object.fromEntries(req.nextUrl.searchParams));
@@ -27,13 +27,18 @@ export const GET = adminHandler(
   { rateLimitPerMinute: 30 },
 );
 
-/** PATCH /api/ads/auto-send — liga/desliga a simulação por canal e ajusta espera, lote e janela. */
+/** PATCH /api/ads/auto-send — modo por canal (desligado, simulação, envio real com confirmação) e limites. */
 export const PATCH = adminHandler(
   async (req) => {
     const b = await parseJsonBody(req, autoSendPatchSchema);
     if (!b.ok) return b.response;
-    const settings = await updateAutoSendSettings(getSql(), b.data, requesterFromSession(getAdminSession(req)?.sid));
-    return jsonNoStore({ settings });
+    try {
+      const settings = await updateAutoSendSettings(getSql(), b.data, requesterFromSession(getAdminSession(req)?.sid));
+      return jsonNoStore({ settings });
+    } catch (err) {
+      if (err instanceof AutoSendError) return errorJson(400, err.code, err.message);
+      throw err;
+    }
   },
   { mutating: true, rateLimitPerMinute: 10 },
 );
