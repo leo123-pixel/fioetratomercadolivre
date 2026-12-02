@@ -359,7 +359,7 @@ async function runChannel(
     let row = await fns.evaluate(id).catch((err) => fns.error(id, err));
     const approved = row.decision === "WOULD_SEND" || row.decision === "WOULD_CREATE_CUSTOMER";
     // Envio adiado (limite do ciclo, pouco tempo ou envios suspensos): fica registrado como avaliação e volta no próximo ciclo.
-    if (mode === "SEND" && approved && !halted && attempts < s.maxSendsPerTick && timeLeft() > 15_000) {
+    if (mode === "SEND" && approved && !halted && attempts < s.maxSendsPerTick && timeLeft() > 10_000) {
       attempts++;
       const evaluatedRow = row;
       row = await fns.send(id, evaluatedRow).catch((err) => sendErrorRow(evaluatedRow, err));
@@ -389,7 +389,7 @@ export interface AutoSendTickResult {
 }
 
 /** Chamado pelo agendador. Só roda com algum canal ligado e dentro do horário da ADS (consulta e grava na ADS). */
-export async function runAdsAutoSend(sql: Sql, opts: { deadline: number }): Promise<AutoSendTickResult> {
+export async function runAdsAutoSend(sql: Sql, opts: { deadline: number; order?: SalesChannel[] }): Promise<AutoSendTickResult> {
   const evaluated = { mercadolivre: 0, nuvemshop: 0 };
   const sent = { mercadolivre: 0, nuvemshop: 0 };
   const s = await getAutoSendSettings(sql);
@@ -404,7 +404,8 @@ export async function runAdsAutoSend(sql: Sql, opts: { deadline: number }): Prom
   if (!hours.open) return { ran: false, reason: hours.reason, evaluated, sent };
   const timeLeft = () => opts.deadline - Date.now();
 
-  if (s.mercadolivre.mode !== "OFF") {
+  const runMl = async () => {
+    if (s.mercadolivre.mode === "OFF" || timeLeft() < 5_000) return;
     const settings = await getAdsOrderSettings(sql, "mercadolivre");
     const r = await runChannel(sql, "mercadolivre", s.mercadolivre.mode, s, await mlCandidates(sql, env, s, s.mercadolivre.mode), timeLeft, {
       evaluate: (id) => evaluateMl(sql, env, id, settings),
@@ -413,22 +414,26 @@ export async function runAdsAutoSend(sql: Sql, opts: { deadline: number }): Prom
     });
     evaluated.mercadolivre = r.evaluated;
     sent.mercadolivre = r.sent;
-  }
-  if (s.nuvemshop.mode !== "OFF" && timeLeft() > 5_000) {
+  };
+  const runNs = async () => {
+    if (s.nuvemshop.mode === "OFF" || timeLeft() < 5_000) return;
     const store = await getConnectedStore(sql).catch(() => null);
-    if (store?.connectionStatus === "ACTIVE") {
-      const settings = await getAdsOrderSettings(sql, "nuvemshop");
-      let conn: Awaited<ReturnType<typeof clientForConnectedStore>> | null = null;
-      const client = async () => (conn ??= await clientForConnectedStore(sql)).client;
-      const r = await runChannel(sql, "nuvemshop", s.nuvemshop.mode, s, await nsCandidates(sql, env, store.storeId, s, s.nuvemshop.mode), timeLeft, {
-        evaluate: (id) => evaluateNs(sql, env, store.storeId, id, settings, client),
-        send: (id, row) => sendNs(sql, store.storeId, id, row, settings),
-        error: (id, err) => errorRow("nuvemshop", env, id, err),
-      });
-      evaluated.nuvemshop = r.evaluated;
-      sent.nuvemshop = r.sent;
-    }
-  }
+    if (store?.connectionStatus !== "ACTIVE") return;
+    const settings = await getAdsOrderSettings(sql, "nuvemshop");
+    let conn: Awaited<ReturnType<typeof clientForConnectedStore>> | null = null;
+    const client = async () => (conn ??= await clientForConnectedStore(sql)).client;
+    const r = await runChannel(sql, "nuvemshop", s.nuvemshop.mode, s, await nsCandidates(sql, env, store.storeId, s, s.nuvemshop.mode), timeLeft, {
+      evaluate: (id) => evaluateNs(sql, env, store.storeId, id, settings, client),
+      send: (id, row) => sendNs(sql, store.storeId, id, row, settings),
+      error: (id, err) => errorRow("nuvemshop", env, id, err),
+    });
+    evaluated.nuvemshop = r.evaluated;
+    sent.nuvemshop = r.sent;
+  };
+  // Ordem alternada a cada ciclo de 5 min: com fila no Mercado Livre, a Nuvemshop não fica sem vez (02/12/2026, os
+  // pedidos 1379–1383 esperaram vários ciclos enquanto o ML usava todo o tempo da etapa).
+  const nsFirst = opts.order ? opts.order[0] === "nuvemshop" : Math.floor(Date.now() / 300_000) % 2 === 1;
+  for (const run of nsFirst ? [runNs, runMl] : [runMl, runNs]) await run();
   // Histórico curto: serve para conferir os pedidos recentes (o envio em si fica nas tabelas de envio).
   await sql.execute(`DELETE FROM ads_auto_send_results WHERE evaluated_at < now() - interval '30 days'`);
   return { ran: true, reason: null, evaluated, sent };
