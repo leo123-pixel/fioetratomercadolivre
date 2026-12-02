@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GET as settingsGet, PUT as settingsPut } from "@/app/api/ads/order-settings/route";
 import { GET as nsAdsGet, POST as nsAdsPost } from "@/app/api/nuvemshop/orders/[orderId]/ads/route";
 import { GET as nsOrdersGet } from "@/app/api/nuvemshop/orders/route";
+import { runAdsAutoSend, updateAutoSendSettings } from "@/lib/ads/auto-send";
 import { getAdsOrderSettings, settingsKey, type AdsOrderSettings } from "@/lib/ads/commercial";
 import { updateInventorySettings } from "@/lib/inventory/settings";
 import { NuvemshopApiError, resetNuvemshopThrottleForTests } from "@/lib/nuvemshop/client";
@@ -494,5 +495,32 @@ describe("frete e desconto do pedido Nuvemshop", () => {
   it("discount já é o total (não soma de novo cupom e meio de pagamento)", () => {
     expect(nsDiscountTotal({ discount: "600.00", discount_coupon: "0.00", discount_gateway: "600.00" })).toBe(600);
     expect(nsDiscountTotal({ discount: "0.00", discount_coupon: "10.00", discount_gateway: "2.00" })).toBe(12);
+  });
+});
+
+describe("envio automático à ADS (simulação, Nuvemshop)", () => {
+  it("pedido pago que chegou pelo webhook: relê o comprador na loja e registra 'enviaria', sem nenhum POST na ADS", async () => {
+    await ready();
+    await sql().execute(`UPDATE nuvemshop_orders SET remote_created_at = now() - interval '1 hour'`);
+    await updateAutoSendSettings(sql(), { nuvemshop: { mode: "SIMULATE" }, delayMinutes: 0 }, ACTOR);
+    const r = await runAdsAutoSend(sql(), { deadline: Date.now() + 60_000 });
+    expect(r.evaluated.nuvemshop).toBe(1);
+    const [row] = await sql().query<{ decision: string; ext: string; label: string; total: string }>(
+      `SELECT decision, external_id AS ext, order_label AS label, total::text AS total FROM ads_auto_send_results`,
+    );
+    expect(row).toMatchObject({ decision: "WOULD_SEND", ext: "N5001", label: "1001" });
+    expect(Number(row.total)).toBe(105);
+    expect(ads.posts).toHaveLength(0);
+  });
+
+  it("variante sem vínculo: bloqueado com o motivo", async () => {
+    await ready({ order: nsOrder(5002, { products: [{ id: 1, product_id: 9, variant_id: 999, quantity: 1, sku: "X", name: "Sem vínculo", price: "100.00" }] } as never) });
+    await sql().execute(`UPDATE nuvemshop_orders SET remote_created_at = now() - interval '1 hour'`);
+    await updateAutoSendSettings(sql(), { nuvemshop: { mode: "SIMULATE" }, delayMinutes: 0 }, ACTOR);
+    await runAdsAutoSend(sql(), { deadline: Date.now() + 60_000 });
+    const [row] = await sql().query<{ decision: string; issues: { code: string; blocking: boolean }[] }>(`SELECT decision, issues FROM ads_auto_send_results WHERE external_id = 'N5002'`);
+    expect(row.decision).toBe("BLOCKED");
+    expect(row.issues.map((i) => i.code)).toContain("unmapped_items");
+    expect(ads.posts).toHaveLength(0);
   });
 });

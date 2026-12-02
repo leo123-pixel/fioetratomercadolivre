@@ -17,6 +17,7 @@ import { classifyError } from "./errors";
 import { processEvents } from "./events";
 import { recoverMissedFeeds } from "./missed-feeds";
 import { recoverRecentOrders } from "./orders";
+import { runAdsAutoSend } from "../ads/auto-send";
 import { pruneSyncHistory } from "../maintenance/retention";
 import { getConnectedStore as getNuvemshopStore } from "../nuvemshop/store";
 import { runNuvemshopTick } from "../nuvemshop/scheduler";
@@ -97,6 +98,8 @@ const PRICE_RESERVE_MS = 60_000;
 const NUVEMSHOP_RESERVE_MS = 100_000;
 /** Tempo máximo da retenção do histórico por tick. */
 const RETENTION_BUDGET_MS = 20_000;
+/** Simulação do envio de pedidos à ADS: cada pedido consulta ML/Nuvemshop e a ADS (~1–3 s). */
+const AUTO_SEND_BUDGET_MS = 20_000;
 /** Releitura automática da lista de anúncios da conta (inventário usado por estoque e preço). */
 const INVENTORY_REFRESH_MIN = 60;
 const INVENTORY_BUDGET_MS = 45_000;
@@ -247,6 +250,12 @@ export async function runTick(sql: Sql, trigger: Trigger): Promise<TickResult> {
   // Nuvemshop (Fase 2): webhooks, pedidos, preço, estoque e escritas. Falhas não afetam o restante do tick.
   if (nsActive && left() > 20_000) {
     await runNuvemshopTick(sql, deadline - 8_000).catch((err) => logger.error("Falha no ciclo Nuvemshop", { err }));
+  }
+  // Envio automático de pedidos à ADS (por enquanto só SIMULAÇÃO: nada é gravado na ADS; ver src/lib/ads/auto-send.ts).
+  if (left() > 25_000) {
+    await runAdsAutoSend(sql, { deadline: Math.min(deadline - 10_000, Date.now() + AUTO_SEND_BUDGET_MS) }).catch((err) =>
+      logger.warn("Falha na simulação do envio automático de pedidos", { err }),
+    );
   }
   // O tempo que sobrar vai para a fila (inclui eventos gerados pelas rotinas, como pedidos recuperados).
   if (left() > 10_000) {

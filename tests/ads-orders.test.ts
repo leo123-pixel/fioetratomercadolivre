@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { GET as adsStateRoute, POST as adsActionRoute } from "@/app/api/orders/[id]/ads/route";
 import { POST as mappingsRoute } from "@/app/api/mappings/route";
+import { getAutoSendSettings, runAdsAutoSend, updateAutoSendSettings } from "@/lib/ads/auto-send";
 import { AdsWriteBlockedError } from "@/lib/ads/client";
 import { saveAdsOrderSettings, settingsKey, type AdsOrderSettings } from "@/lib/ads/commercial";
 import { createAdsCustomer, lookupAdsCustomer } from "@/lib/ads/customers";
@@ -920,5 +921,67 @@ describe("pedido cancelado no ML depois de enviado à ADS", () => {
     // Cancelado sem nunca ter ido à ADS continua só "Bloqueado".
     const other = await readyOrder(w, "2000000000000104", { status: "cancelled" });
     expect((await getOrder(t.sql(), other))!.order).toMatchObject({ adsImportStatus: "BLOCKED" });
+  });
+});
+
+describe("envio automático à ADS (simulação)", () => {
+  const simulate = async (on = true) => {
+    await updateAutoSendSettings(t.sql(), { mercadolivre: { mode: on ? "SIMULATE" : "OFF" }, delayMinutes: 0 }, "admin:test");
+    return runAdsAutoSend(t.sql(), { deadline: Date.now() + 60_000 });
+  };
+  const results = () =>
+    t.sql().query<{ decision: string; ext: string; issues: { code: string }[]; customer: string | null; total: string | null }>(
+      `SELECT decision, external_id AS ext, issues, customer_status AS customer, total::text AS total FROM ads_auto_send_results ORDER BY id`,
+    );
+  const recent = (id: string) => t.sql().execute(`UPDATE marketplace_order_inbox SET date_created = now() - interval '1 hour' WHERE id = $1::bigint`, [id]);
+
+  it("desligado por padrão: nada é avaliado", async () => {
+    const w = mockWorld();
+    await recent(await readyOrder(w));
+    expect((await getAutoSendSettings(t.sql())).mercadolivre.mode).toBe("OFF");
+    expect(await runAdsAutoSend(t.sql(), { deadline: Date.now() + 60_000 })).toMatchObject({ ran: false });
+    expect(await results()).toHaveLength(0);
+  });
+
+  it("pedido pronto: lê os dados do comprador sozinho e registra 'enviaria', sem nenhum POST na ADS; não reavalia sem mudança", async () => {
+    const w = mockWorld();
+    const id = await readyOrder(w);
+    await recent(id);
+    await t.sql().execute(`DELETE FROM marketplace_order_billing`); // a simulação consulta de novo, como o operador
+    const r = await simulate();
+    expect(r.evaluated.mercadolivre).toBe(1);
+    const [row] = await results();
+    expect(row).toMatchObject({ decision: "WOULD_SEND", ext: expect.stringMatching(/^[MP]/), customer: "FOUND" });
+    expect(Number(row.total)).toBeGreaterThan(0);
+    expect(w.adsPosts).toHaveLength(0);
+    expect((await simulate()).evaluated.mercadolivre).toBe(0);
+  });
+
+  it("cliente inexistente com cadastro completo: 'cadastraria o cliente e enviaria' (nenhum cliente criado)", async () => {
+    const w = mockWorld();
+    const id = await readyOrder(w);
+    w.clientes.length = 0;
+    await t.sql().execute(`DELETE FROM ads_customers`);
+    await recent(id);
+    await simulate();
+    expect((await results())[0]).toMatchObject({ decision: "WOULD_CREATE_CUSTOMER", customer: "NOT_FOUND" });
+    expect(w.adsPosts).toHaveLength(0);
+  });
+
+  it("sem configuração comercial: bloqueado com o motivo; depois de corrigir, é reavaliado", async () => {
+    const w = mockWorld();
+    const id = await readyOrder(w);
+    await recent(id);
+    await t.sql().execute(`DELETE FROM app_settings WHERE key = $1`, [settingsKey()]);
+    await simulate();
+    const [blocked] = await results();
+    expect(blocked.decision).toBe("BLOCKED");
+    expect(blocked.issues.map((i) => i.code)).toContain("settings_missing");
+    // Bloqueado volta a ser avaliado depois de 30 min (o operador pode ter corrigido).
+    await saveSettings();
+    await t.sql().execute(`UPDATE ads_auto_send_results SET evaluated_at = now() - interval '31 minutes'`);
+    await simulate();
+    expect((await results())[0].decision).toBe("WOULD_SEND");
+    expect(w.adsPosts).toHaveLength(0);
   });
 });
