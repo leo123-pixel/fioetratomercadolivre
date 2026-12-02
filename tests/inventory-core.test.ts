@@ -454,6 +454,27 @@ describe("Inventory Core — falhas, concorrência, snapshots e transferências"
     expect(ignored.status).toBe("IGNORED_STALE");
   });
 
+  it("leitura ao vivo começa pelo saldo mais antigo: produto só da Nuvemshop com ADS velha passa na frente do anúncio do ML com cache novo", async () => {
+    await updateInventorySettings(sql(), { liveAdsMaxProducts: 1 }, ACTOR);
+    const ml = await product(303);
+    const ns = await product(304);
+    await stock(ml, 5, { fetchedAt: new Date(Date.now() - 5 * 60_000) }); // renovado pela sincronização do ML
+    await stock(ns, 8, { fetchedAt: new Date(Date.now() - 3 * 86_400_000) }); // ninguém relê há 3 dias
+    await listing("MLB43", ml, { qty: 5 });
+    const m = mockStock({ ads: [{ produtoId: 303, filialId: "01", estoque: 5 }, { produtoId: 304, filialId: "01", estoque: 2 }] });
+    await run({ live: true, productIds: [ml, ns] });
+    const asked = (m.handler.mock.calls as [string | URL | Request][]).map(([u]) => String(u instanceof Request ? u.url : u)).filter((u) => u.includes("/estoques"));
+    expect(asked.length).toBeGreaterThan(0);
+    expect(asked.every((u) => u.includes("304") && !u.includes("303"))).toBe(true);
+    expect(await position(ns)).toMatchObject({ adsStatus: "KNOWN", ads: "2" }); // saldo real, não o de 3 dias atrás
+    expect(await position(ml)).toMatchObject({ ads: "5" });
+    // Na execução seguinte, o produto do ML (agora o mais antigo) é que é lido ao vivo.
+    m.handler.mockClear();
+    await run({ live: true, productIds: [ml, ns] });
+    const next = (m.handler.mock.calls as [string | URL | Request][]).map(([u]) => String(u instanceof Request ? u.url : u)).filter((u) => u.includes("/estoques"));
+    expect(next.every((u) => u.includes("303") && !u.includes("304"))).toBe(true);
+  });
+
   it("prazo curto: sem tempo para a leitura ao vivo, nenhuma consulta à ADS e o cálculo usa o último saldo (não vira ERROR)", async () => {
     const p = await product(302);
     await stock(p, 4, { fetchedAt: new Date(Date.now() - 30 * 60_000) });

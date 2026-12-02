@@ -255,8 +255,21 @@ async function execute(sql: Sql, runId: string, correlationId: string, opts: Sha
   let live = new Map<number, LiveStock>();
   let liveSkipped = 0;
   if (opts.live) {
-    const withListings = new Set(listings.flatMap((l) => l.components.map((c) => c.productId)));
-    const order = [...productIds].sort((a, b) => Number(withListings.has(b)) - Number(withListings.has(a)));
+    // Leitura ao vivo primeiro para quem tem o saldo mais antigo (cache product_stocks ou última leitura do núcleo).
+    // Antes, os produtos com anúncio no ML iam na frente e ocupavam o limite por execução, mas o cache deles já é
+    // renovado pela sincronização do ML: em 02/12/2026, 224 variantes só da Nuvemshop estavam com a ADS lida havia
+    // 39 a 134 h (estoque da loja calculado sobre saldo velho).
+    const lastRead = new Map<number, number>();
+    const seen = (id: number, at: Date | string | null) => {
+      if (at) lastRead.set(id, Math.max(lastRead.get(id) ?? 0, new Date(at).getTime()));
+    };
+    for (const r of cache) seen(r.productId, r.fetchedAt);
+    const reads = await sql.query<{ productId: number; at: Date | null }>(
+      `SELECT product_id AS "productId", max(ads_fetched_at) AS at FROM inventory_pools WHERE product_id = ANY($1::int[]) GROUP BY 1`,
+      [productIds],
+    );
+    for (const r of reads) seen(r.productId, r.at);
+    const order = [...productIds].sort((a, b) => (lastRead.get(a) ?? 0) - (lastRead.get(b) ?? 0) || a - b);
     const fetched = await fetchLiveStocks(order.slice(0, settings.liveAdsMaxProducts).map((id) => skus.get(id)!), liveReadDeadline(opts.deadline, productIds.length));
     live = fetched.live;
     liveSkipped = fetched.skipped;
