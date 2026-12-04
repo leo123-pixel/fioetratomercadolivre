@@ -27,6 +27,7 @@ export const POST = adminHandler(
         draftVersion: body.data.draftVersion,
         fingerprint: body.data.fingerprint,
         requestedBy: requesterFromSession(getAdminSession(req)?.sid),
+        allowDuplicate: body.data.allowDuplicate === true,
       });
       scheduleWorker();
       return jsonNoStore({ job, replayed }, replayed ? 200 : 202);

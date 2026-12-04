@@ -4,6 +4,8 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, errorText } from "@/lib/client-api";
 import { useAutoListingSync } from "@/app/(admin)/useAutoListingSync";
+import { ExistingListingsNotice } from "@/app/(admin)/ExistingListingsNotice";
+import type { ExistingListing } from "@/lib/publish/existing";
 import { draftDisplayStatus, formatDateTime, formatMoney, formatNumber, formatPercent, listingStatusLabel, PUBLICATION_JOB_LABEL } from "@/lib/format";
 
 // ---------------------------------------------------------------------------- tipos
@@ -1125,11 +1127,15 @@ interface ReviewData {
   fingerprint: string;
   publishable: boolean;
   reason: string | null;
+  existingListings?: ExistingListing[];
+  inventoryReadAt?: string | null;
 }
 
 function ReviewDialog(props: { data: ReviewData; draftId: number; onClose: () => void; onPublished: (msg: string) => void }) {
   const r = props.data.review;
+  const existing = props.data.existingListings ?? [];
   const [confirmed, setConfirmed] = useState(false);
+  const [duplicateConfirmed, setDuplicateConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -1138,7 +1144,7 @@ function ReviewDialog(props: { data: ReviewData; draftId: number; onClose: () =>
     setError(null);
     try {
       const res = await api<{ job: { id: string }; replayed: boolean }>(`/api/listing-drafts/${props.draftId}/publish`, {
-        body: { confirm: true, draftVersion: r.draftVersion, fingerprint: props.data.fingerprint },
+        body: { confirm: true, draftVersion: r.draftVersion, fingerprint: props.data.fingerprint, ...(existing.length ? { allowDuplicate: duplicateConfirmed } : {}) },
       });
       if (!res.ok) return setError(errorText(res));
       props.onPublished(
@@ -1156,6 +1162,11 @@ function ReviewDialog(props: { data: ReviewData; draftId: number; onClose: () =>
       <div className="card" style={{ maxWidth: 720, width: "100%", maxHeight: "90vh", overflow: "auto", marginBottom: 0 }}>
         <h2 id="review-title">Confirmar publicação no Mercado Livre</h2>
         {!props.data.publishable && <div className="alert error">{props.data.reason}</div>}
+        <ExistingListingsNotice
+          listings={existing}
+          inventoryReadAt={props.data.inventoryReadAt}
+          lead="Publicar agora cria OUTRO anúncio. Só continue se quiser mesmo um anúncio adicional (ex.: outro tipo de anúncio)."
+        />
         <dl className="details">
           <div>
             <dt>Produto</dt>
@@ -1224,9 +1235,20 @@ function ReviewDialog(props: { data: ReviewData; draftId: number; onClose: () =>
           <input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} style={{ marginTop: 4 }} />
           Confirmo a criação deste anúncio na conta {r.account.nickname ?? r.account.meliUserId} com os dados acima (versão {r.draftVersion}).
         </label>
+        {existing.length > 0 && (
+          <label style={{ display: "flex", gap: 8, alignItems: "flex-start", marginTop: 8, fontWeight: 500 }}>
+            <input type="checkbox" checked={duplicateConfirmed} onChange={(e) => setDuplicateConfirmed(e.target.checked)} style={{ marginTop: 4 }} />
+            Conferi os anúncios acima ({existing.map((l) => l.itemId).filter((v, i, a) => a.indexOf(v) === i).join(", ")}) e quero criar mais um anúncio para este produto.
+          </label>
+        )}
         {error && <div className="alert error" style={{ marginTop: 10 }}>{error}</div>}
         <div className="actions">
-          <button className="btn btn-primary" type="button" disabled={!confirmed || !props.data.publishable || busy} onClick={publish}>
+          <button
+            className="btn btn-primary"
+            type="button"
+            disabled={!confirmed || (existing.length > 0 && !duplicateConfirmed) || !props.data.publishable || busy}
+            onClick={publish}
+          >
             {busy ? "Enviando…" : "Publicar no Mercado Livre"}
           </button>
           <button className="btn btn-secondary" type="button" onClick={props.onClose}>

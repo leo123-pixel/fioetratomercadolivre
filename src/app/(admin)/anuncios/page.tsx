@@ -5,6 +5,7 @@ import { logger } from "@/lib/logger";
 import { getMonitoringSummary } from "@/lib/marketplace/health";
 import { kickIfStale } from "@/lib/marketplace/scheduler";
 import { getCapabilities } from "@/lib/meli/capabilities";
+import { findExistingListings } from "@/lib/publish/existing";
 import { getSql } from "@/lib/sql";
 import { PageProblem } from "../PageProblem";
 import { ListingsPanel } from "./ListingsPanel";
@@ -33,7 +34,7 @@ export default async function AnunciosPage({ searchParams }: { searchParams: Pro
   if ((await requireAdminPage("/anuncios")) === "config") return <PageProblem kind="config" />;
   const tab = sp.tab && sp.tab in DRAFT_TABS ? sp.tab : "rascunhos";
   const page = Math.max(1, Number(sp.page) || 1);
-  let data, caps, health;
+  let data, caps, health, existing;
   try {
     const sql = getSql();
     [data, caps, health] = await Promise.all([
@@ -41,6 +42,8 @@ export default async function AnunciosPage({ searchParams }: { searchParams: Pro
       getCapabilities(sql),
       getMonitoringSummary(sql),
     ]);
+    // Rascunhos ainda não publicados: avisa se o produto já tem anúncio criado direto no ML (evita duplicar).
+    existing = await findExistingListings(sql, data.items.filter((d) => !d.marketplaceItemId).map((d) => d.productId));
     await kickIfStale(sql);
   } catch (err) {
     logger.error("Falha ao carregar anúncios", { err });
@@ -110,7 +113,18 @@ export default async function AnunciosPage({ searchParams }: { searchParams: Pro
       </form>
       <ListingsPanel
         tab={tab}
-        rows={JSON.parse(JSON.stringify(data.items))}
+        rows={JSON.parse(
+          JSON.stringify(
+            data.items.map((d) => ({
+              ...d,
+              otherListings: d.marketplaceItemId
+                ? []
+                : (existing.get(d.productId) ?? [])
+                    .filter((l, i, all) => l.draftId !== d.id && all.findIndex((x) => x.itemId === l.itemId) === i)
+                    .map((l) => ({ itemId: l.itemId, permalink: l.permalink, status: l.status, source: l.source })),
+            })),
+          ),
+        )}
         total={data.total}
         page={data.page}
         pageSize={data.pageSize}

@@ -1,6 +1,7 @@
 import { adminHandler, type RouteContext } from "@/lib/api";
 import { errorJson, jsonNoStore } from "@/lib/http";
 import { getCapabilities } from "@/lib/meli/capabilities";
+import { existingListingsFor, inventoryReadAt } from "@/lib/publish/existing";
 import { fingerprint, loadContext, reviewSummary } from "@/lib/publish/payload";
 import { getSql } from "@/lib/sql";
 import { parseId } from "@/lib/validation";
@@ -23,7 +24,11 @@ export const GET = adminHandler(async (_req, ctx: RouteContext<{ id: string }>) 
   const fp = fingerprint(context);
   const d = context.draft;
   const publishable = d.status === "VALIDATED" && d.validatedVersion === d.version && d.validatedFingerprint === fp;
+  const [existing, readAt] = await Promise.all([existingListingsFor(sql, d.productId, id), inventoryReadAt(sql)]);
   return jsonNoStore({
+    /** Anúncios que o produto já tem no ML: publicar outro exige `allowDuplicate` (confirmação explícita). */
+    existingListings: existing,
+    inventoryReadAt: readAt,
     review: reviewSummary(context, { meliUserId: caps.meliUserId, nickname: caps.nickname }),
     status: d.status,
     fingerprint: fp,

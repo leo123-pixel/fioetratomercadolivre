@@ -5,12 +5,17 @@ import { useState } from "react";
 import { api, errorText } from "@/lib/client-api";
 import { DRAFT_STATUS_LABEL, listingStatusLabel } from "@/lib/format";
 import { useAutoListingSync } from "@/app/(admin)/useAutoListingSync";
+import { ExistingListingsNotice } from "@/app/(admin)/ExistingListingsNotice";
+import type { ExistingListing } from "@/lib/publish/existing";
 
 /** Resumo do anúncio do produto e acesso ao editor completo (/anuncios/preparar/[id]). */
 export function ListingCard(props: {
   productId: number;
   productInactive: boolean;
   draft: { id: number; status: string; marketplaceItemId: string | null; permalink: string | null; listingStatus: string | null } | null;
+  /** Outros anúncios do produto no ML (criados direto no ML, vinculados ou prováveis). */
+  existing?: ExistingListing[];
+  inventoryReadAt?: string | null;
 }) {
   const router = useRouter();
   useAutoListingSync(Boolean(props.draft?.marketplaceItemId));
@@ -53,6 +58,11 @@ export function ListingCard(props: {
       ) : (
         <p className="muted">Prepare o anúncio (categoria, atributos, preço, imagens), valide e publique manualmente. Salvar nunca publica.</p>
       )}
+      <ExistingListingsNotice
+        listings={props.existing ?? []}
+        inventoryReadAt={props.inventoryReadAt}
+        lead={props.draft?.marketplaceItemId ? "Além do anúncio acima, o produto tem os anúncios abaixo." : "Confira antes de preparar ou publicar um novo anúncio para não duplicar."}
+      />
       <div className="actions">
         {props.draft ? (
           <a className="btn btn-primary" href={`/anuncios/preparar/${props.draft.id}`}>

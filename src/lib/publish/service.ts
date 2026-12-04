@@ -5,6 +5,7 @@ import { isUniqueViolation, type Sql } from "../sql";
 import { getCapabilities } from "../meli/capabilities";
 import { recordEvent } from "./events";
 import { fingerprint, loadContext } from "./payload";
+import { describeExisting, existingListingsFor } from "./existing";
 import { syncItem } from "./listings";
 
 /**
@@ -15,6 +16,8 @@ import { syncItem } from "./listings";
  * - chave de idempotência (rascunho + versão + conteúdo): repetir o mesmo comando devolve o mesmo job;
  * - índice único parcial: no máximo um job ativo/incerto por rascunho;
  * - unicidade de anúncio por produto e conta (marketplace_listings);
+ * - anúncio criado fora do integrador (vinculado, mesmo SKU/EAN ou sugerido no inventário da conta) bloqueia,
+ *   salvo confirmação explícita do administrador na revisão (`allowDuplicate`); o lote nunca confirma;
  * - SELLER_SKU "ADS-<id>" permite conferir no ML se o anúncio já existe antes de enviar e após falhas.
  */
 export const PUBLICATION_JOB_STATUSES = ["QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "UNKNOWN", "CANCELED"] as const;
@@ -68,6 +71,8 @@ export interface PublishRequest {
   fingerprint: string;
   requestedBy: string;
   batchId?: string | null;
+  /** O administrador viu os anúncios já existentes do produto e quer criar outro mesmo assim. */
+  allowDuplicate?: boolean;
 }
 
 export function idempotencyKey(draftId: number, version: number, fp: string): string {
@@ -120,6 +125,13 @@ export async function requestPublication(sql: Sql, req: PublishRequest): Promise
         [ctx.draft.productId, caps.meliUserId],
       );
       if (listed) throw new PublishRejectedError("already_published", `Produto já publicado nesta conta (${listed.itemId}).`);
+      const alreadyListed = (await existingListingsFor(tx, ctx.draft.productId, req.draftId)).filter((l) => l.source !== "INTEGRATOR");
+      if (alreadyListed.length && !req.allowDuplicate) {
+        throw new PublishRejectedError(
+          "possible_duplicate",
+          `Este produto já parece estar anunciado no Mercado Livre: ${describeExisting(alreadyListed)}. Confira antes de publicar; para criar outro anúncio mesmo assim, confirme na janela de revisão do anúncio.`,
+        );
+      }
 
       const [job] = await tx.query<PublicationJob>(
         `WITH ins AS (
@@ -137,7 +149,13 @@ export async function requestPublication(sql: Sql, req: PublishRequest): Promise
         type: "publication_requested",
         from: "VALIDATED",
         to: "PUBLISHING",
-        details: { version: req.draftVersion, requestedBy: req.requestedBy, batchId: req.batchId ?? null, account: caps.meliUserId },
+        details: {
+          version: req.draftVersion,
+          requestedBy: req.requestedBy,
+          batchId: req.batchId ?? null,
+          account: caps.meliUserId,
+          ...(alreadyListed.length ? { duplicateConfirmedWith: alreadyListed.map((l) => l.itemId) } : {}),
+        },
       });
       return { job, replayed: false };
     });

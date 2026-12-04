@@ -60,6 +60,8 @@ export const publishSchema = z
     confirm: z.literal(true),
     draftVersion: z.number().int().positive(),
     fingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+    /** Confirmação de que o produto já tem anúncio no ML e mesmo assim deve ser criado outro. */
+    allowDuplicate: z.boolean().optional(),
   })
   .strict();
 
