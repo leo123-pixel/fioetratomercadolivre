@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { api, errorText } from "@/lib/client-api";
 import { DRAFT_STATUS_LABEL, formatMoney, listingStatusLabel, stockLabel } from "@/lib/format";
 import { useAutoListingSync } from "@/app/(admin)/useAutoListingSync";
+import { EXISTING_SOURCE_LABEL, type ExistingSource } from "@/lib/publish/existing";
 
 export interface ProductRowView {
   id: number;
@@ -29,6 +30,8 @@ export interface ProductRowView {
   marketplaceItemId: string | null;
   permalink: string | null;
   listingStatus: string | null;
+  /** Anúncios do produto criados fora do integrador (direto no ML), vinculados ou prováveis. */
+  otherListings: { itemId: string; permalink: string | null; status: string | null; source: ExistingSource }[];
 }
 
 type Feedback = { kind: "success" | "error" | "warn"; text: string } | null;
@@ -254,6 +257,24 @@ export function ProductTable({
                         )
                       ) : (
                         draft && <span className={`chip ${draft.tone}`}>{draft.text}</span>
+                      )}
+                      {(p.otherListings ?? []).slice(0, 2).map((l) => {
+                        const label = `${l.source === "SUGGESTED" ? "Talvez já no ML" : "Já no ML"} · ${l.itemId}`;
+                        const title = `Anúncio criado fora do integrador: ${EXISTING_SOURCE_LABEL[l.source]}${l.status ? ` · ${listingStatusLabel(l.status).text}` : ""}. Confira antes de anunciar de novo.`;
+                        return l.permalink ? (
+                          <a key={l.itemId} className="chip warn" href={l.permalink} target="_blank" rel="noopener noreferrer" title={title}>
+                            {label}
+                          </a>
+                        ) : (
+                          <span key={l.itemId} className="chip warn" title={title}>
+                            {label}
+                          </span>
+                        );
+                      })}
+                      {(p.otherListings?.length ?? 0) > 2 && (
+                        <a className="chip warn" href={`/produtos/${p.id}`}>
+                          +{p.otherListings.length - 2} no ML
+                        </a>
                       )}
                       {p.imageCount === 0 && <span className="chip">sem imagem</span>}
                     </div>

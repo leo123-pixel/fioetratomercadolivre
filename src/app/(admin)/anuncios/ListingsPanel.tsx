@@ -37,6 +37,8 @@ interface Row {
   primaryImageUrl: string | null;
   lastError: string | null;
   updatedAt: string;
+  /** Anúncios do produto criados fora do integrador (direto no ML), vinculados ou prováveis. */
+  otherListings?: { itemId: string; permalink: string | null; status: string | null; source: string }[];
 }
 
 interface Job {
@@ -153,7 +155,13 @@ export function ListingsPanel(props: {
     try {
       const items = [];
       for (const row of selRows.filter((r) => r.status === "VALIDATED")) {
-        const r = await api<{ review: { draftVersion: number; price: string | null; quantity: number | null; categoryName: string | null; title: string | null }; fingerprint: string; publishable: boolean; reason: string | null }>(
+        const r = await api<{
+          review: { draftVersion: number; price: string | null; quantity: number | null; categoryName: string | null; title: string | null };
+          fingerprint: string;
+          publishable: boolean;
+          reason: string | null;
+          existingListings?: { itemId: string }[];
+        }>(
           `/api/listing-drafts/${row.id}/review`,
         );
         if (!r.ok) continue;
@@ -165,8 +173,11 @@ export function ListingsPanel(props: {
           price: r.data.review.price,
           quantity: r.data.review.quantity,
           category: r.data.review.categoryName,
-          publishable: r.data.publishable,
-          reason: r.data.reason,
+          // Produto já anunciado no ML: o lote nunca cria outro anúncio; publique individualmente, confirmando na revisão.
+          publishable: r.data.publishable && !r.data.existingListings?.length,
+          reason: r.data.existingListings?.length
+            ? `já anunciado no ML (${[...new Set(r.data.existingListings.map((l) => l.itemId))].join(", ")}): publique individualmente`
+            : r.data.reason,
         });
       }
       setBatch({ items });
@@ -320,6 +331,24 @@ export function ListingsPanel(props: {
                     <td className="cell-name">
                       <a href={`/anuncios/preparar/${r.id}`}>{r.familyName || r.title || r.productName}</a>
                       {r.lastError && r.status === "FAILED" && <small style={{ color: "var(--danger-fg)" }}>{r.lastError}</small>}
+                      {!!r.otherListings?.length && (
+                        <small style={{ color: "var(--warn-fg)" }}>
+                          ⚠ {r.otherListings.some((l) => l.source !== "SUGGESTED") ? "Já anunciado no ML" : "Talvez já anunciado no ML"}:{" "}
+                          {r.otherListings.map((l, i) => (
+                            <span key={l.itemId}>
+                              {i > 0 && ", "}
+                              {l.permalink ? (
+                                <a href={l.permalink} target="_blank" rel="noopener noreferrer">
+                                  {l.itemId}
+                                </a>
+                              ) : (
+                                l.itemId
+                              )}
+                              {l.status ? ` (${listingStatusLabel(l.status).text})` : ""}
+                            </span>
+                          ))}
+                        </small>
+                      )}
                     </td>
                     <td className="num">{r.adsProductId}</td>
                     <td>

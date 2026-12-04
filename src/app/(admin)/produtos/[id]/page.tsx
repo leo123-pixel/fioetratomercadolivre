@@ -7,6 +7,7 @@ import { getCatalogSettings, listPriceTables } from "@/lib/catalog/settings";
 import { ConfigError } from "@/lib/env";
 import { formatDate, formatDateTime, formatMoney, formatNumber, formatPercent } from "@/lib/format";
 import { logger } from "@/lib/logger";
+import { existingListingsFor, inventoryReadAt } from "@/lib/publish/existing";
 import { getSql } from "@/lib/sql";
 import { PageProblem } from "../../PageProblem";
 import { ListingCard } from "./ListingCard";
@@ -31,21 +32,23 @@ export default async function ProductPage({ params }: { params: Promise<{ id: st
   try {
     const product = await getProduct(sql, id);
     if (!product) notFound();
-    const [prices, stocks, images, draft, settings, tables] = await Promise.all([
+    const [prices, stocks, images, draft, settings, tables, existing, readAt] = await Promise.all([
       getProductPrices(sql, id),
       getProductStocks(sql, id),
       listImages(sql, id),
       getDraftByProduct(sql, id),
       getCatalogSettings(sql),
       listPriceTables(sql),
+      existingListingsFor(sql, id),
+      inventoryReadAt(sql),
     ]);
-    data = { product, prices, stocks, images, draft, settings, tables };
+    data = { product, prices, stocks, images, draft, settings, tables, existing, readAt };
   } catch (err) {
     if ((err as { digest?: string })?.digest?.startsWith("NEXT_")) throw err;
     logger.error("Falha ao carregar produto", { id, err });
     return <PageProblem kind={err instanceof ConfigError ? "config" : "database"} />;
   }
-  const { product, prices, stocks, images, draft, settings, tables } = data;
+  const { product, prices, stocks, images, draft, settings, tables, existing, readAt } = data;
   const status = stockStatus(stocks);
   const stockTotal = stocks.reduce((acc, s) => acc + Number(s.quantity), 0);
 
@@ -258,6 +261,8 @@ export default async function ProductPage({ params }: { params: Promise<{ id: st
         productId={product.id}
         productInactive={product.inactive}
         draft={draft ? { id: draft.id, status: draft.status, marketplaceItemId: draft.marketplaceItemId, permalink: draft.permalink, listingStatus: draft.listingStatus } : null}
+        existing={JSON.parse(JSON.stringify(existing.filter((l) => !draft || l.draftId !== draft.id)))}
+        inventoryReadAt={readAt ? readAt.toISOString() : null}
       />
     </>
   );

@@ -5,6 +5,7 @@ import { listPriceTables } from "@/lib/catalog/settings";
 import { ConfigError } from "@/lib/env";
 import { formatDateTime, formatNumber } from "@/lib/format";
 import { logger } from "@/lib/logger";
+import { findExistingListings } from "@/lib/publish/existing";
 import { getSql } from "@/lib/sql";
 import { PageProblem } from "../PageProblem";
 import { ImportControls } from "./ImportControls";
@@ -31,9 +32,10 @@ export default async function ProdutosPage({ searchParams }: { searchParams: Pro
 
   const query = parseProductQuery(raw);
   const sql = getSql();
-  let list, kpis, options, tables;
+  let list, kpis, options, tables, existing;
   try {
     [list, kpis, options, tables] = await Promise.all([listProducts(sql, query), getCatalogKpis(sql), listFilterOptions(sql), listPriceTables(sql)]);
+    existing = await findExistingListings(sql, list.items.map((p) => p.id));
   } catch (err) {
     logger.error("Falha ao carregar o catálogo", { err });
     return <PageProblem kind={err instanceof ConfigError ? "config" : "database"} />;
@@ -43,6 +45,9 @@ export default async function ProdutosPage({ searchParams }: { searchParams: Pro
   const rows: ProductRowView[] = list.items.map((p) => ({
     ...p,
     stockFetchedAt: p.stockFetchedAt ? new Date(p.stockFetchedAt).toISOString() : null,
+    otherListings: (existing.get(p.id) ?? [])
+      .filter((l, i, all) => l.source !== "INTEGRATOR" && all.findIndex((x) => x.itemId === l.itemId) === i)
+      .map((l) => ({ itemId: l.itemId, permalink: l.permalink, status: l.status, source: l.source })),
   }));
   const pages = Math.max(1, Math.ceil(list.total / list.pageSize));
   const filterParams: Record<string, string> = {};

@@ -704,3 +704,78 @@ describe("exibição de anúncio encerrado/excluído", () => {
     expect(draftDisplayStatus("DRAFT", "deleted").text).toBe("Rascunho");
   });
 });
+
+describe("aviso e bloqueio de anúncio duplicado (anúncio criado direto no ML)", () => {
+  async function seedLegacy(itemId: string, opts: { gtins?: string[]; sku?: string | null; status?: string; variationId?: string } = {}) {
+    await t.sql().execute(
+      `INSERT INTO legacy_listings (marketplace_account_id, marketplace_item_id, variation_id, title, status, seller_sku, gtins, origin, permalink, price)
+       VALUES ('42', $1, $2, $3, $4, $5, $6::text[], 'EXTERNAL', $7, 99.9)`,
+      [itemId, opts.variationId ?? "", `Anúncio manual ${itemId}`, opts.status ?? "active", opts.sku ?? null, opts.gtins ?? [], `https://produto.mercadolivre.com.br/${itemId}`],
+    );
+  }
+  async function link(itemId: string, productId: number) {
+    const [{ id }] = await t.sql().query<{ id: string }>(
+      `INSERT INTO marketplace_product_mappings (mapping_type, marketplace_item_id, product_id, ads_product_id, created_by)
+       SELECT 'ITEM', $1, id, ads_product_id, 'admin:test' FROM products WHERE id = $2 RETURNING id::text AS id`,
+      [itemId, productId],
+    );
+    return id;
+  }
+
+  it("encontra anúncios vinculados, com o SKU ou o EAN do produto; ignora encerrados, rejeitados, kits e vínculos de outro produto", async () => {
+    const { findExistingListings } = await import("@/lib/publish/existing");
+    await setup();
+    const p = await seedProduct(1804);
+    const other = await seedProduct(1805);
+    await t.sql().execute(`UPDATE products SET ean = '7890000000001' WHERE id = $1`, [other]);
+    await seedLegacy("MLB100"); // vinculado
+    await link("MLB100", p);
+    await seedLegacy("MLB101", { sku: "ADS-1804" });
+    await seedLegacy("MLB102", { gtins: ["07896014106226"] }); // zeros à esquerda não importam
+    await seedLegacy("MLB103", { gtins: ["7896014106226"], status: "closed" }); // encerrado
+    await seedLegacy("MLB104", { gtins: ["7896014106226"] }); // vinculado a outro produto
+    await link("MLB104", other);
+    await seedLegacy("MLB105", { gtins: ["7896014106226"] }); // rejeitado pelo operador para este produto
+    await t.sql().execute(`INSERT INTO legacy_listing_rejections (marketplace_item_id, product_id, rejected_by) VALUES ('MLB105', $1, 'x')`, [p]);
+    await seedLegacy("MLB106"); // kit que contém o produto
+    const kit = await link("MLB106", p);
+    await t.sql().execute(`INSERT INTO marketplace_mapping_components (mapping_id, product_id, ads_product_id, quantity) VALUES ($1::bigint, $2, 1804, 2)`, [kit, p]);
+
+    const found = (await findExistingListings(t.sql(), [p, other])).get(p)!;
+    expect(found.map((l) => [l.itemId, l.source])).toEqual([
+      ["MLB100", "LINKED"],
+      ["MLB101", "SKU"],
+      ["MLB102", "GTIN"],
+    ]);
+    expect((await findExistingListings(t.sql(), [other])).get(other)!.map((l) => l.itemId)).toEqual(["MLB104"]);
+  });
+
+  it("bloqueia a publicação (individual e em lote) até o administrador confirmar na revisão; a confirmação fica no histórico", async () => {
+    const { createCalls } = await setup();
+    const draftId = await seedValidatedDraft();
+    const draft = (await getDraft(t.sql(), draftId))!;
+    await seedLegacy("MLB200", { gtins: ["7896014106226"] });
+
+    const review = await (await reviewRoute(send(`/api/listing-drafts/${draftId}/review`, "GET"), ctx({ id: String(draftId) }))).json();
+    expect(review.existingListings.map((l: { itemId: string }) => l.itemId)).toEqual(["MLB200"]);
+
+    await expect(publish(draftId)).rejects.toMatchObject({ code: "possible_duplicate" });
+    const body = { confirm: true, draftVersion: draft.version, fingerprint: draft.validatedFingerprint };
+    const blocked = await publishRoute(send(`/api/listing-drafts/${draftId}/publish`, "POST", body), ctx({ id: String(draftId) }));
+    expect(blocked.status).toBe(409);
+    expect((await blocked.json()).message).toContain("MLB200");
+    const batch = await (await batchRoute(send("/api/listing-drafts/publish-batch", "POST", { confirm: true, items: [{ draftId, draftVersion: draft.version, fingerprint: draft.validatedFingerprint }] }))).json();
+    expect(batch.results[0]).toMatchObject({ ok: false, code: "possible_duplicate" });
+    expect(await t.sql().query(`SELECT 1 FROM marketplace_publication_jobs`)).toHaveLength(0);
+
+    const ok = await publishRoute(send(`/api/listing-drafts/${draftId}/publish`, "POST", { ...body, allowDuplicate: true }), ctx({ id: String(draftId) }));
+    expect(ok.status).toBe(202);
+    const [ev] = await t.sql().query<{ details: { duplicateConfirmedWith?: string[] } }>(
+      `SELECT details FROM marketplace_listing_events WHERE listing_draft_id = $1 AND event_type = 'publication_requested'`,
+      [draftId],
+    );
+    expect(ev.details.duplicateConfirmedWith).toEqual(["MLB200"]);
+    await runWorker();
+    expect(createCalls()).toHaveLength(1);
+  });
+});
