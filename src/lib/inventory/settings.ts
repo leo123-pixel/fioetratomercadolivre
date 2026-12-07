@@ -20,6 +20,12 @@ export interface InventorySettings {
   adsDeductsOnOrderCreated: boolean;
   /** Situações do pedido na ADS (GET /pedidos/status) que comprovam a baixa. Vazio = nenhuma comprovação automática. */
   adsReflectedStatuses: string[];
+  /**
+   * Atraso do saldo de GET /estoques em relação à criação do pedido na ADS (minutos). Observado em 07/12/2026:
+   * o ADSNET mostra a venda na hora, mas a API só devolve o saldo baixado ~1–1,5 h depois. Enquanto o envio
+   * for mais novo que a leitura do saldo menos esse atraso, o pedido continua descontado (nos dois motores).
+   */
+  adsReflectionLagMinutes: number;
   /** Pendente sem evidência na ADS há mais que isso → REQUIRES_RECONCILIATION. */
   pendingReconcileAfterDays: number;
   /** Janela de pedidos lida para formar compromissos. */
@@ -36,6 +42,7 @@ export const DEFAULT_INVENTORY_SETTINGS: InventorySettings = {
   channelWarehouses: { mercadolivre: "principal", nuvemshop: "principal" },
   adsDeductsOnOrderCreated: false,
   adsReflectedStatuses: [],
+  adsReflectionLagMinutes: 180,
   pendingReconcileAfterDays: 7,
   orderLookbackDays: 30,
   maxSnapshotAgeMinutes: 60,
@@ -52,6 +59,7 @@ export const settingsPatchSchema = z
     channelWarehouses: z.record(z.string().regex(/^[a-z0-9_]{2,30}$/), z.string().regex(WAREHOUSE_RE)).optional(),
     adsDeductsOnOrderCreated: z.boolean().optional(),
     adsReflectedStatuses: z.array(z.string().trim().min(2).max(60)).max(20).optional(),
+    adsReflectionLagMinutes: z.number().int().min(0).max(48 * 60).optional(),
     pendingReconcileAfterDays: z.number().int().min(1).max(90).optional(),
     orderLookbackDays: z.number().int().min(1).max(120).optional(),
     maxSnapshotAgeMinutes: z.number().int().min(5).max(24 * 60).optional(),

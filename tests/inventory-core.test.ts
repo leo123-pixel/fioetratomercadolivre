@@ -299,7 +299,8 @@ describe("Inventory Core — pedidos e compromissos", () => {
     await stock(p, 10);
     await listing("MLB22", p, { qty: 8 });
     const o = await order("3003", [{ itemId: "MLB22", productId: p, qty: 2 }]);
-    await submission(o, "3003", "SENT");
+    // Enviado há 4 h: passado o atraso da API, o sincronizador atual já não desconta.
+    await submission(o, "3003", "SENT", { updatedAt: new Date(Date.now() - 4 * 3_600_000) });
     await run();
     expect((await reservations(p))[0].state).toBe("PENDING_ERP");
     expect(await position(p)).toMatchObject({ pending: "2", safe: 8 });
@@ -313,8 +314,24 @@ describe("Inventory Core — pedidos e compromissos", () => {
     await stock(p, 10);
     await listing("MLB23", p, { qty: 10 });
     const o = await order("3004", [{ itemId: "MLB23", productId: p, qty: 3 }]);
-    await submission(o, "3004", "SENT");
+    await submission(o, "3004", "SENT", { updatedAt: new Date(Date.now() - 4 * 3_600_000) });
     await updateInventorySettings(sql(), { adsDeductsOnOrderCreated: true }, ACTOR);
+    await run();
+    expect(await position(p)).toMatchObject({ pending: "0", safe: 10 });
+  });
+
+  it("política 'a ADS baixa na criação': envio recente continua descontado durante o atraso do saldo da API", async () => {
+    const p = await product(204);
+    await stock(p, 10);
+    await listing("MLB24", p, { qty: 10 });
+    const o = await order("3005", [{ itemId: "MLB24", productId: p, qty: 3 }]);
+    await submission(o, "3005", "SENT");
+    await updateInventorySettings(sql(), { adsDeductsOnOrderCreated: true }, ACTOR);
+    await run();
+    expect((await reservations(p))[0].state).toBe("REFLECTED_IN_ERP");
+    expect(await position(p)).toMatchObject({ pending: "3", safe: 7 });
+    // Atraso 0: comportamento anterior (refletido na hora).
+    await updateInventorySettings(sql(), { adsReflectionLagMinutes: 0 }, ACTOR);
     await run();
     expect(await position(p)).toMatchObject({ pending: "0", safe: 10 });
   });

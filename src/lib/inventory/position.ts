@@ -5,7 +5,8 @@
  *                           (a ADS não informa separadamente físico × reservado: as reservas internas do
  *                           ERP, se existirem, já estão embutidas nesse saldo e NÃO são descontadas de novo)
  *   compromissos pendentes = reservas locais ainda não refletidas na ADS (PENDING_ERP e
- *                           REQUIRES_RECONCILIATION). REFLECTED_IN_ERP e RELEASED não são descontadas.
+ *                           REQUIRES_RECONCILIATION), mais as REFLECTED_IN_ERP só por política cujo envio é
+ *                           mais novo que (leitura do saldo − atraso da API). RELEASED não é descontada.
  *   disponível seguro      = max(0, ⌊ADS⌋ − ⌈pendentes⌉ − reserva de segurança)
  *
  * Saldo ausente ou falha na ADS NUNCA vira zero: o disponível fica desconhecido (null) e nenhuma cota
@@ -24,7 +25,14 @@ export interface SnapshotInput {
 
 export interface PositionInput {
   snapshot: SnapshotInput;
-  reservations: { quantity: number | string; state: ReservationState }[];
+  /**
+   * `inFlightSince`: momento do envio à ADS de um compromisso dado como refletido só por política (pedido
+   * criado = baixado). Se for mais novo que a leitura do saldo menos `adsLagMinutes`, a API ainda não
+   * devolve a baixa e o compromisso continua descontado.
+   */
+  reservations: { quantity: number | string; state: ReservationState; inFlightSince?: Date | string | null }[];
+  /** Atraso do saldo ADS (GET /estoques) em relação à criação do pedido. 0/ausente = sem atraso. */
+  adsLagMinutes?: number;
   safetyReserve: number;
   now?: Date;
   maxSnapshotAgeMinutes: number;
@@ -54,12 +62,19 @@ export function computePosition(input: PositionInput): Position {
   let pending = 0;
   let reflected = 0;
   let reconciliation = 0;
+  // Envios mais novos que este instante ainda não aparecem no saldo lido (sem data de leitura: o próprio agora).
+  const lagMs = Math.max(0, input.adsLagMinutes ?? 0) * 60_000;
+  const reflectedBefore = (input.snapshot.fetchedAt ?? now).getTime() - lagMs;
   for (const r of input.reservations) {
     const q = num(r.quantity);
     if (!Number.isFinite(q) || q <= 0) continue;
     if (countsAsPending(r.state)) pending += q;
     if (r.state === "REQUIRES_RECONCILIATION") reconciliation++;
-    if (r.state === "REFLECTED_IN_ERP") reflected += q;
+    if (r.state === "REFLECTED_IN_ERP") {
+      const since = r.inFlightSince ? new Date(r.inFlightSince).getTime() : NaN;
+      if (lagMs && Number.isFinite(since) && since > reflectedBefore) pending += q;
+      else reflected += q;
+    }
   }
   const reserve = Math.max(0, Math.floor(input.safetyReserve || 0));
   const age = input.snapshot.fetchedAt ? (now.getTime() - input.snapshot.fetchedAt.getTime()) / 60_000 : null;

@@ -213,6 +213,23 @@ describe("posição segura", () => {
     const p = computePosition({ snapshot: { ...fresh, quantity: "2" }, reservations: [{ quantity: 5, state: "PENDING_ERP" }], safetyReserve: 3, now, maxSnapshotAgeMinutes: 60 });
     expect(p.safeSellable).toBe(0);
   });
+
+  it("refletido só por política: continua descontado enquanto a API da ADS não mostra a baixa (caso 16159)", () => {
+    // Saldo lido às 15:15 = 1; pedido enviado às 14:20 (55 min antes) ainda não está no saldo da API.
+    const read = new Date("2026-12-07T18:15:00Z");
+    const recent = { quantity: 1, state: "REFLECTED_IN_ERP" as const, inFlightSince: "2026-12-07T17:20:00Z" };
+    const old = { quantity: 2, state: "REFLECTED_IN_ERP" as const, inFlightSince: "2026-12-07T12:30:00Z" };
+    const base = { snapshot: { status: "KNOWN" as const, quantity: 1, fetchedAt: read }, safetyReserve: 0, now: read, maxSnapshotAgeMinutes: 60 };
+    const p = computePosition({ ...base, reservations: [recent, old], adsLagMinutes: 180 });
+    expect(p).toMatchObject({ safeSellable: 0, pendingCommitments: 1, reflectedCommitments: 2, reliability: "RELIABLE" });
+    // Sem atraso configurado: comportamento anterior.
+    expect(computePosition({ ...base, reservations: [recent, old] }).safeSellable).toBe(1);
+    // Baixa confirmada (sem inFlightSince) nunca volta a ser descontada.
+    expect(computePosition({ ...base, reservations: [{ quantity: 1, state: "REFLECTED_IN_ERP" }], adsLagMinutes: 180 }).safeSellable).toBe(1);
+    // O atraso conta a partir da LEITURA do saldo, não do agora: leitura antiga mantém o envio descontado.
+    const stale = computePosition({ ...base, snapshot: { ...base.snapshot, fetchedAt: new Date("2026-12-07T13:00:00Z") }, reservations: [old], adsLagMinutes: 180 });
+    expect(stale.pendingCommitments).toBe(2);
+  });
 });
 
 describe("compromissos (estado como função dos fatos)", () => {

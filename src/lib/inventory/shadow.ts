@@ -275,7 +275,7 @@ async function execute(sql: Sql, runId: string, correlationId: string, opts: Sha
     liveSkipped = fetched.skipped;
   }
   const policies = await effectivePolicies(sql, productIds);
-  const legacyPending = await pendingConsumption(sql, productIds, stockSettings.pendingOrderWindowDays);
+  const legacyPending = await pendingConsumption(sql, productIds, stockSettings.pendingOrderWindowDays, settings.adsReflectionLagMinutes);
 
   const discrepancies: DiscrepancyInput[] = [];
   const warehouses = [...new Set(CHANNELS.map((c) => settings.channelWarehouses[c] ?? "principal"))];
@@ -569,8 +569,12 @@ async function evaluatePool(tx: Sql, c: PoolContext): Promise<PoolOutcome> {
   }
 
   // 2. Compromissos locais deste pool (simulados não entram na posição real).
-  const reservations = await tx.query<{ quantity: string; state: "PENDING_ERP" | "REFLECTED_IN_ERP" | "RELEASED" | "REQUIRES_RECONCILIATION" }>(
-    `SELECT trim_scale(quantity)::text AS quantity, state FROM inventory_reservations WHERE pool_id = $1::bigint AND NOT simulated`,
+  // inFlightSince: refletido só porque o pedido foi criado na ADS (sem baixa confirmada) → data do envio.
+  const reservations = await tx.query<{ quantity: string; state: "PENDING_ERP" | "REFLECTED_IN_ERP" | "RELEASED" | "REQUIRES_RECONCILIATION"; inFlightSince: string | null }>(
+    `SELECT trim_scale(quantity)::text AS quantity, state,
+            CASE WHEN state = 'REFLECTED_IN_ERP' AND NOT COALESCE((facts->>'adsStockConfirmed')::boolean, false)
+                 THEN facts->>'adsSubmissionAt' END AS "inFlightSince"
+     FROM inventory_reservations WHERE pool_id = $1::bigint AND NOT simulated`,
     [row.id],
   );
 
@@ -589,6 +593,7 @@ async function evaluatePool(tx: Sql, c: PoolContext): Promise<PoolOutcome> {
   const position = computePosition({
     snapshot,
     reservations,
+    adsLagMinutes: c.settings.adsDeductsOnOrderCreated ? c.settings.adsReflectionLagMinutes : 0,
     safetyReserve: c.eff.safetyReserve,
     now: c.now,
     maxSnapshotAgeMinutes: c.settings.maxSnapshotAgeMinutes,
