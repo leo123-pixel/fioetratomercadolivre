@@ -43,7 +43,7 @@ export function getMarketplaceConfig(): MarketplaceConfig {
     ordersRecoveryWindowHours: intEnv("MELI_ORDERS_RECOVERY_WINDOW_HOURS", 48, 1, 720),
     eventMaxAttempts: intEnv("MELI_EVENT_MAX_ATTEMPTS", 8, 1, 50),
     orderRawRetentionDays: intEnv("ORDER_RAW_RETENTION_DAYS", 180, 1, 3650),
-    eventRetentionDays: intEnv("MELI_EVENT_RETENTION_DAYS", 90, 7, 3650),
+    eventRetentionDays: intEnv("MELI_EVENT_RETENTION_DAYS", 14, 7, 3650),
     backlogAlertMinutes: intEnv("MELI_BACKLOG_ALERT_MINUTES", 30, 5, 1440),
     webhookAllowedIps: (process.env.MELI_WEBHOOK_ALLOWED_IPS ?? "")
       .split(",")

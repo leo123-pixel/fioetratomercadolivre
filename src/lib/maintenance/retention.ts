@@ -13,7 +13,15 @@ import type { Sql } from "../sql";
  *   - propostas em aberto (PROPOSED/APPROVED/APPLYING) e propostas de estoque ligadas a uma atualização (stock_sync_jobs);
  *   - preços efetivamente aplicados no ML (applied_at) — histórico de alterações;
  *   - decisões Nuvemshop ligadas a uma escrita (job_id) por 30 dias.
- * Ledger, snapshots, reservas e movimentos do Inventory Core não são tocados.
+ *
+ * Em 07/12/2026 o banco voltou a 100%: além do histórico acima, tabelas do Inventory Core e as tentativas de
+ * estoque cresciam sem limite. Delas sai só o que é observação ou diagnóstico antigo:
+ *   - leituras de saldo da ADS no ledger (inventory_movements ADS_STOCK_SNAPSHOT) — o gatilho da tabela só permite
+ *     apagar esse tipo, e só com mais de 7 dias; pedidos, reservas, cotas e envios à ADS ficam para sempre;
+ *   - leituras de saldo (inventory_snapshots), mantendo a última de cada estoque — nenhuma tela ou rotina as lê;
+ *   - eventos da outbox já suprimidos no modo sombra (as chaves levam a versão do estoque e nunca se repetem);
+ *   - request/response das tentativas de atualização de estoque no ML (stock_sync_attempts).
+ * Reservas, cotas, divergências e auditoria do Inventory Core não são tocados.
  *
  * Apagar não diminui o arquivo do banco (o Postgres reaproveita o espaço): para o tamanho cair no painel do
  * Supabase é preciso um VACUUM FULL nessas tabelas depois da primeira limpeza (docs/retencao-historico.md).
@@ -22,8 +30,14 @@ export const RETENTION_DAYS = {
   nuvemshopSyncItems: 3,
   nuvemshopSyncItemsWithJob: 30,
   inventorySyncProposals: 3,
-  stockSyncProposals: 3, // era 7: ~14 mil propostas/dia deixavam a tabela em ~100 MB (27/11/2026)
+  // era 3 (antes 7): ~10 mil propostas/dia de ~3 KB mantinham a tabela em ~100 MB (07/12/2026)
+  stockSyncProposals: 1,
   priceSyncProposals: 7,
+  /** Mínimo de 7: o gatilho de inventory_movements recusa apagar leituras mais novas. */
+  inventoryMovementSnapshots: 7,
+  inventorySnapshots: 7,
+  inventoryOutbox: 7,
+  stockSyncAttempts: 30,
 } as const;
 
 const BATCH = 10_000;
@@ -69,6 +83,30 @@ const RULES: Rule[] = [
         AND t.applied_at IS NULL
         AND t.status NOT IN ('PROPOSED', 'APPLYING')
         AND t.id NOT IN (SELECT max(id) FROM price_sync_proposals GROUP BY marketplace_item_id)`,
+  },
+  {
+    table: "inventory_movements",
+    days: RETENTION_DAYS.inventoryMovementSnapshots,
+    candidates: `SELECT t.id FROM inventory_movements t
+      WHERE t.event_type = 'ADS_STOCK_SNAPSHOT' AND t.recorded_at < now() - make_interval(days => $1::int)`,
+  },
+  {
+    table: "inventory_snapshots",
+    days: RETENTION_DAYS.inventorySnapshots,
+    candidates: `SELECT t.id FROM inventory_snapshots t
+      WHERE t.created_at < now() - make_interval(days => $1::int)
+        AND t.id NOT IN (SELECT max(id) FROM inventory_snapshots GROUP BY pool_id)`,
+  },
+  {
+    table: "inventory_outbox_events",
+    days: RETENTION_DAYS.inventoryOutbox,
+    candidates: `SELECT t.id FROM inventory_outbox_events t
+      WHERE t.status = 'SUPPRESSED_SHADOW' AND t.created_at < now() - make_interval(days => $1::int)`,
+  },
+  {
+    table: "stock_sync_attempts",
+    days: RETENTION_DAYS.stockSyncAttempts,
+    candidates: `SELECT t.id FROM stock_sync_attempts t WHERE t.created_at < now() - make_interval(days => $1::int)`,
   },
 ];
 
