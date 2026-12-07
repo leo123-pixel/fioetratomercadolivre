@@ -607,12 +607,15 @@ describe("simulação, confirmação e aplicação", () => {
     const r = await preview();
     expect(byItem(r.proposals, "MLB1")).toMatchObject({ pendingOrders: "3", proposedQuantity: 5, direction: "INCREASE", eligible: true });
     expect(byItem(r.proposals, "MLB2")).toMatchObject({ eligible: false, reasonCode: "RECENT_SALE" });
-    // Depois de enviado à ADS (SENT), o pedido deixa de ser descontado.
+    // Enviado à ADS (SENT) agora: o saldo da API só mostra a baixa ~1–1,5 h depois → continua descontado.
     await sql.execute(
-      `INSERT INTO ads_order_submissions (order_id, marketplace_order_id, external_id, environment, status, payload, payload_hash, requested_by, sent_at)
-       VALUES ($1, '2001', 'ML-2001', 'producao', 'SENT', '{}', 'h', 'x', now())`,
+      `INSERT INTO ads_order_submissions (order_id, marketplace_order_id, external_id, environment, status, payload, payload_hash, requested_by, sent_at, completed_at)
+       VALUES ($1, '2001', 'ML-2001', 'producao', 'SENT', '{}', 'h', 'x', now(), now())`,
       [o1],
     );
+    expect(byItem((await preview(["MLB1"])).proposals, "MLB1")).toMatchObject({ pendingOrders: "3", proposedQuantity: 5 });
+    // Passado o atraso configurado (padrão 180 min), deixa de ser descontado.
+    await sql.execute(`UPDATE ads_order_submissions SET sent_at = now() - interval '4 hours', completed_at = now() - interval '4 hours' WHERE order_id = $1`, [o1]);
     expect(byItem((await preview(["MLB1"])).proposals, "MLB1")).toMatchObject({ pendingOrders: "0", proposedQuantity: 8 });
   });
 

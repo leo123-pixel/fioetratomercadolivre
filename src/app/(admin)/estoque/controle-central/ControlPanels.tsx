@@ -435,6 +435,7 @@ interface Settings {
   channelWarehouses: Record<string, string>;
   adsDeductsOnOrderCreated: boolean;
   adsReflectedStatuses: string[];
+  adsReflectionLagMinutes: number;
   pendingReconcileAfterDays: number;
   orderLookbackDays: number;
   maxSnapshotAgeMinutes: number;
@@ -453,6 +454,7 @@ export function SettingsEditor({ settings }: { settings: Settings }) {
         channelWarehouses: s.channelWarehouses,
         adsDeductsOnOrderCreated: s.adsDeductsOnOrderCreated,
         adsReflectedStatuses: statuses.split(",").map((x) => x.trim()).filter(Boolean),
+        adsReflectionLagMinutes: s.adsReflectionLagMinutes,
         pendingReconcileAfterDays: s.pendingReconcileAfterDays,
         orderLookbackDays: s.orderLookbackDays,
         maxSnapshotAgeMinutes: s.maxSnapshotAgeMinutes,
@@ -467,8 +469,9 @@ export function SettingsEditor({ settings }: { settings: Settings }) {
     <div className="card">
       <h2>Semântica da baixa na ADS e parâmetros</h2>
       <div className="alert warn">
-        Ainda não está confirmado com a Tecdisa em que momento a ADS baixa o saldo. Enquanto não houver confirmação, deixe “a ADS baixa ao criar o pedido”
-        desmarcado: o pedido enviado continua descontado até a situação na ADS comprovar a baixa.
+        O ADSNET registra a venda ao criar o pedido, mas o saldo da API (GET /estoques) só mostra a baixa cerca de 1–1,5 h depois (observado em
+        07/12/2026). Por isso, mesmo com “a ADS baixa ao criar o pedido” marcado, o pedido enviado continua descontado durante o atraso abaixo, no
+        Inventory Core e no sincronizador do Mercado Livre.
       </div>
       <div className="form-grid">
         <div className="field full">
@@ -480,6 +483,17 @@ export function SettingsEditor({ settings }: { settings: Settings }) {
         <div className="field full">
           <label htmlFor="set-st">Situações do pedido na ADS que comprovam a baixa (separadas por vírgula)</label>
           <input id="set-st" type="text" value={statuses} onChange={(e) => setStatuses(e.target.value)} placeholder='ex.: Faturado, Nota Emitida' />
+        </div>
+        <div className="field">
+          <label htmlFor="set-lag">Atraso do saldo ADS após o envio (min)</label>
+          <input
+            id="set-lag"
+            type="number"
+            min={0}
+            max={2880}
+            value={s.adsReflectionLagMinutes}
+            onChange={(e) => setS({ ...s, adsReflectionLagMinutes: Math.min(2880, Math.max(0, Math.floor(Number(e.target.value) || 0))) })}
+          />
         </div>
         <div className="field">
           <label htmlFor="set-ml">Depósito do Mercado Livre</label>

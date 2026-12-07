@@ -6,6 +6,7 @@ import { mapStocks } from "../ads/schemas";
 import { getEnv } from "../env";
 import { acquireLease, releaseLease } from "../imports/jobs";
 import { upsertStocks } from "../imports/upserts";
+import { getInventorySettings } from "../inventory/settings";
 import { logger, sanitize } from "../logger";
 import { raiseAlert } from "../marketplace/alerts";
 import { backoffMs, classifyError, retrySleep } from "../marketplace/errors";
@@ -178,8 +179,10 @@ export async function fetchAdsStocks(sql: Sql, productIds: number[], settings: S
 /**
  * Unidades vendidas no ML ainda não refletidas na ADS: linhas mapeadas de pedidos não cancelados, na janela,
  * sem envio confirmado (SENT) à ADS deste ambiente. Kits consomem cada componente × quantidade.
+ * Um envio SENT há menos de `lagMinutes` continua contando: o saldo de GET /estoques só devolve a baixa
+ * ~1–1,5 h depois da criação do pedido (sem isso o anúncio voltava a subir logo após cada envio).
  */
-export async function pendingConsumption(sql: Sql, productIds: number[], windowDays: number): Promise<Map<number, number>> {
+export async function pendingConsumption(sql: Sql, productIds: number[], windowDays: number, lagMinutes = 0): Promise<Map<number, number>> {
   if (!productIds.length) return new Map();
   let environment = "producao";
   try {
@@ -193,7 +196,8 @@ export async function pendingConsumption(sql: Sql, productIds: number[], windowD
        JOIN marketplace_order_inbox o ON o.id = i.order_id
        WHERE i.mapping_status = 'MAPPED' AND COALESCE(o.order_status, '') NOT IN ('cancelled', 'invalid')
          AND COALESCE(o.date_created, o.received_at) > now() - make_interval(days => $2::int)
-         AND NOT EXISTS (SELECT 1 FROM ads_order_submissions s WHERE s.order_id = o.id AND s.status = 'SENT' AND s.environment = $3::text)
+         AND NOT EXISTS (SELECT 1 FROM ads_order_submissions s WHERE s.order_id = o.id AND s.status = 'SENT' AND s.environment = $3::text
+                         AND COALESCE(s.completed_at, s.sent_at, s.updated_at) <= now() - make_interval(mins => $4::int))
      )
      SELECT comp.product_id AS "productId", sum(l.quantity * comp.qty)::text AS qty
      FROM lines l
@@ -204,7 +208,7 @@ export async function pendingConsumption(sql: Sql, productIds: number[], windowD
      ) comp
      WHERE comp.product_id = ANY($1::int[])
      GROUP BY comp.product_id`,
-    [productIds, windowDays, environment],
+    [productIds, windowDays, environment, Math.max(0, Math.floor(lagMinutes))],
   );
   return new Map(rows.map((r) => [r.productId, Number(r.qty)]));
 }
@@ -283,9 +287,10 @@ async function buildContext(sql: Sql, selected: Pool[], all: Pool[], settings: S
     for (const c of p.components!) consumers.set(c.productId, (consumers.get(c.productId) ?? new Set()).add(p.key));
   }
   const productIds = [...new Set(selected.flatMap((p) => (p.components ?? []).map((c) => c.productId)))];
+  const lag = (await getInventorySettings(sql)).adsReflectionLagMinutes;
   const [ads, pending, policies, signals] = await Promise.all([
     fetchAdsStocks(sql, productIds, settings, adsOpts),
-    pendingConsumption(sql, productIds, settings.pendingOrderWindowDays),
+    pendingConsumption(sql, productIds, settings.pendingOrderWindowDays, lag),
     getGroupPolicies(sql, productIds),
     saleSignals(
       sql,
