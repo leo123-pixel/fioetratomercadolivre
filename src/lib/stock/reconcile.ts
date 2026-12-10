@@ -930,6 +930,21 @@ async function requeue(sql: Sql, job: ClaimedJob, code: string, message: string,
 
 const statusText = (s: RemoteState | null) => (s ? s.items.map((i) => `${i.itemId}:${i.status}${i.subStatus.length ? `(${i.subStatus.join("/")})` : ""}`).join(", ").slice(0, 500) : null);
 
+/**
+ * A resposta do PUT no anúncio já traz a quantidade gravada? Só vale para a escrita pelo anúncio (o ML devolve o
+ * anúncio atualizado); a escrita no User Product (MLA/MLC) não devolve a quantidade e continua dependendo da releitura.
+ */
+export function writeEchoesTarget(call: { operation: string }, response: unknown, variationId: string, target: number): boolean {
+  if (!response || typeof response !== "object") return false;
+  const r = response as { available_quantity?: unknown; variations?: unknown };
+  if (call.operation === "PUT_ITEM_QUANTITY") return r.available_quantity === target;
+  if (call.operation === "PUT_ITEM_VARIATION_QUANTITY" && Array.isArray(r.variations)) {
+    const v = (r.variations as { id?: unknown; available_quantity?: unknown }[]).find((x) => String(x?.id) === variationId);
+    return v?.available_quantity === target;
+  }
+  return false;
+}
+
 /** Lê de novo até a quantidade aparecer (o ML pode levar alguns instantes para refletir a escrita). */
 async function verify(pool: Pool, target: number): Promise<RemoteState> {
   let state = await readRemoteState(pool);
@@ -995,9 +1010,11 @@ async function runJob(sql: Sql, job: ClaimedJob, deadline?: number, pools?: Pool
     }
     const call = buildWrite(pool, state, job.targetQuantity);
     let wrote = false;
+    let writeResponse: unknown = null;
     try {
       const res = await executeWrite(call);
       wrote = true;
+      writeResponse = res.response;
       await logAttempt(sql, job.id, { operation: call.operation, request: { path: call.path, body: call.body, headers: call.headers }, response: res.response, httpStatus: res.status, durationMs: res.durationMs });
     } catch (err) {
       const c = classifyError(err);
@@ -1031,6 +1048,23 @@ async function runJob(sql: Sql, job: ClaimedJob, deadline?: number, pools?: Pool
       }
       if (after.quantity === job.targetQuantity) {
         return finishJob(sql, job, { status: "SUCCEEDED", model: state.model, before, applied: after.quantity, statusBefore, statusAfter });
+      }
+      if (writeEchoesTarget(call, writeResponse, pool.variationId, job.targetQuantity)) {
+        // MLB User Products: o PUT no anúncio devolve a quantidade nova, mas o saldo do User Product (a leitura usada na
+        // conferência) leva mais que os ~3 s da verificação para refletir, principalmente logo depois de uma venda. Em
+        // 10/12/2026 todos os 21 NOT_REFLECTED do dia eram assim, e o ciclo seguinte já lia o valor gravado. O próximo
+        // ciclo reconfere: se o ML realmente não tiver aplicado, grava de novo.
+        await updateLocal(sql, pool, after, job.targetQuantity);
+        return finishJob(sql, job, {
+          status: "SUCCEEDED",
+          model: state.model,
+          before,
+          applied: job.targetQuantity,
+          statusBefore,
+          statusAfter,
+          code: "READBACK_LAG",
+          message: `O Mercado Livre confirmou ${job.targetQuantity} na resposta da gravação; a releitura ainda mostrava ${after.quantity ?? "desconhecida"} (atraso do ML). Reconferido no próximo ciclo.`,
+        });
       }
       return finishJob(sql, job, {
         status: "DIVERGED",

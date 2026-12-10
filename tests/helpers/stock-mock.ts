@@ -23,7 +23,8 @@ export interface MockItem {
   seller_id?: number;
 }
 
-export type PutMode = "ok" | "ignore" | "500" | "500_applied" | "timeout_applied" | "400" | "409_external";
+/** up_lag: o anúncio aplica e responde a quantidade nova, mas o saldo do User Product ainda não reflete (atraso do ML). */
+export type PutMode = "ok" | "ignore" | "up_lag" | "500" | "500_applied" | "timeout_applied" | "400" | "409_external";
 
 export interface StockMockState {
   items: Map<string, MockItem>;
@@ -160,6 +161,13 @@ export function mockStock(init: Partial<StockMockState> = {}) {
       switch (mode) {
         case "ignore":
           return json({ ok: true });
+        case "up_lag": {
+          const lag = path.match(/^\/items\/(MLB\d+)$/);
+          const it = lag && state.items.get(lag[1]);
+          if (!it) return json({ message: "not found" }, 404);
+          setQty(it, Number(b.available_quantity));
+          return json({ id: it.id, available_quantity: it.available_quantity });
+        }
         case "500":
           return json({ message: "internal error" }, 500);
         case "500_applied":
