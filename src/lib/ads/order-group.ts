@@ -110,3 +110,14 @@ export async function resolveOrderGroup(sql: Sql, orderInboxId: string, opts: { 
   }
   return group(packId, members, issues);
 }
+
+/**
+ * Relê no ML cada pedido do grupo (situação, pagamento, itens) antes de uma gravação na ADS. O integrador só fica
+ * sabendo de um cancelamento quando o evento do ML é processado, e o envio não pode depender disso (16/12/2026:
+ * dois pedidos cancelados no ML foram enviados sozinhos à ADS). Falha na leitura = erro (quem chama não envia).
+ */
+export async function refreshGroupFromMl(sql: Sql, g: OrderGroup): Promise<void> {
+  for (const m of g.orders) {
+    if ((await processOrder(sql, m.orderId)) === null) throw new Error(`Pedido ${m.orderId} não encontrado no Mercado Livre`);
+  }
+}

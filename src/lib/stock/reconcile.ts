@@ -9,6 +9,7 @@ import { upsertStocks } from "../imports/upserts";
 import { getInventorySettings } from "../inventory/settings";
 import { logger, sanitize } from "../logger";
 import { raiseAlert } from "../marketplace/alerts";
+import { saleCancelledSql } from "../marketplace/order-status";
 import { backoffMs, classifyError, retrySleep } from "../marketplace/errors";
 import { MeliHttpError } from "../meli/api";
 import { MeliAuthError } from "../meli/tokens";
@@ -194,7 +195,7 @@ export async function pendingConsumption(sql: Sql, productIds: number[], windowD
     `WITH lines AS (
        SELECT i.quantity, i.product_id, i.mapping_id FROM marketplace_order_items i
        JOIN marketplace_order_inbox o ON o.id = i.order_id
-       WHERE i.mapping_status = 'MAPPED' AND COALESCE(o.order_status, '') NOT IN ('cancelled', 'invalid')
+       WHERE i.mapping_status = 'MAPPED' AND NOT ${saleCancelledSql("o")}
          AND COALESCE(o.date_created, o.received_at) > now() - make_interval(days => $2::int)
          AND NOT EXISTS (SELECT 1 FROM ads_order_submissions s WHERE s.order_id = o.id AND s.status = 'SENT' AND s.environment = $3::text
                          AND COALESCE(s.completed_at, s.sent_at, s.updated_at) <= now() - make_interval(mins => $4::int))
@@ -218,7 +219,7 @@ async function saleSignals(sql: Sql, itemIds: string[], windowDays: number): Pro
   if (!itemIds.length) return new Map();
   const rows = await sql.query<{ itemId: string; unmapped: number; lastOrderAt: Date | null }>(
     `SELECT i.marketplace_item_id AS "itemId",
-            count(*) FILTER (WHERE i.mapping_status = 'UNMAPPED' AND COALESCE(o.order_status, '') NOT IN ('cancelled', 'invalid'))::int AS unmapped,
+            count(*) FILTER (WHERE i.mapping_status = 'UNMAPPED' AND NOT ${saleCancelledSql("o")})::int AS unmapped,
             max(COALESCE(o.date_created, o.received_at)) AS "lastOrderAt"
      FROM marketplace_order_items i JOIN marketplace_order_inbox o ON o.id = i.order_id
      WHERE i.marketplace_item_id = ANY($1::text[]) AND COALESCE(o.date_created, o.received_at) > now() - make_interval(days => $2::int)

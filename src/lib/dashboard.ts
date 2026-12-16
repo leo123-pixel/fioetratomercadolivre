@@ -1,4 +1,5 @@
 import { ADS_TIMEZONE, adsHoursLabel, adsHoursState } from "./ads/hours";
+import { saleCancelledSql } from "./marketplace/order-status";
 import { listOrders, type OrderListItem } from "./marketplace/orders";
 import { getConnectionSummary } from "./meli/connection";
 import { countVariantFilters } from "./nuvemshop/queries";
@@ -64,7 +65,7 @@ export async function getDashboard(sql: Sql): Promise<DashboardData> {
          SELECT to_char(d.day, 'YYYY-MM-DD') AS day, count(o.id)::int AS orders, COALESCE(sum(o.total_amount), 0)::text AS amount
          FROM days d
          LEFT JOIN marketplace_order_inbox o
-           ON (o.date_created AT TIME ZONE $1::text)::date = d.day AND COALESCE(o.order_status, '') <> 'cancelled'
+           ON (o.date_created AT TIME ZONE $1::text)::date = d.day AND NOT ${saleCancelledSql("o")}
          GROUP BY d.day ORDER BY d.day`,
         [TZ],
       ),

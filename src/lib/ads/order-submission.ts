@@ -2,7 +2,7 @@ import "server-only";
 import { logger, redactString } from "../logger";
 import type { Sql } from "../sql";
 import { adsCall, AdsApiError, adsEnvironment, assertAdsWriteAllowed } from "./client";
-import { externalIdForGroup, resolveOrderGroup } from "./order-group";
+import { externalIdForGroup, refreshGroupFromMl, resolveOrderGroup } from "./order-group";
 import { buildAdsOrder, sanitizePayload } from "./order-payload";
 
 /**
@@ -122,6 +122,12 @@ export async function sendOrderToAds(sql: Sql, orderInboxId: string, opts: { pay
   if (active?.status === "UNKNOWN") throw new SubmissionError("needs_reconcile", "Envio anterior com resultado incerto: consulte o resultado na ADS antes de qualquer reenvio");
   if (active?.status === "SENDING") throw new SubmissionError("in_progress", "Envio em andamento");
 
+  // Situação atual no ML (cancelamento, estorno, itens): o que está gravado pode estar atrasado em relação ao ML.
+  try {
+    await refreshGroupFromMl(sql, group);
+  } catch (err) {
+    throw new SubmissionError("refresh_failed", `Não foi possível reler o pedido no Mercado Livre antes do envio (${err instanceof Error ? err.message : "erro"}); tente novamente em instantes`);
+  }
   const built = await buildAdsOrder(sql, orderInboxId, { group });
   if (!built.ok || !built.payload) throw new SubmissionError("not_valid", "Pedido não passou na validação", built.issues.filter((i) => i.blocking));
   if (built.payloadHash !== opts.payloadHash) throw new SubmissionError("payload_changed", "Os dados do pedido mudaram desde a visualização: valide e confira de novo antes de enviar");

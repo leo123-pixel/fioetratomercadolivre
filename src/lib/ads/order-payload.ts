@@ -1,6 +1,7 @@
 import "server-only";
 import { createHash } from "node:crypto";
 import { getOrderBilling, maskDocument, validDocument, type StoredBilling } from "../marketplace/billing";
+import { shipmentCancelledReason } from "../marketplace/order-status";
 import type { Sql } from "../sql";
 import { adsCall, adsEnvironment, adsProblem } from "./client";
 import { getAdsOrderSettings, prazoDays, type AdsOrderSettings } from "./commercial";
@@ -172,6 +173,15 @@ export async function buildAdsOrder(sql: Sql, orderInboxId: string, opts: { sett
     if (m.orderStatus === "cancelled" || m.orderStatus === "invalid") block("order_cancelled", `${label} ${m.orderStatus === "cancelled" ? "cancelado" : "inválido"} no Mercado Livre`);
     const payment = `agamento não aprovado (situação: ${m.paymentStatus ?? "desconhecida"})`;
     if (m.paymentStatus !== "approved") block("payment_not_approved", group.isPack ? `${label}: p${payment}` : `P${payment}`);
+  }
+  // Envio cancelado no ML com o pedido ainda "pago" = venda cancelada (ver shipmentCancelledReason).
+  const shipmentIds = [...new Set(members.map((m) => m.shipmentId).filter((s): s is string => !!s))];
+  if (shipmentIds.length) {
+    const cancelled = await sql.query<{ substatus: string | null }>(
+      `SELECT substatus FROM marketplace_shipments WHERE shipment_id = ANY($1::text[]) AND status = 'cancelled'`,
+      [shipmentIds],
+    );
+    for (const c of cancelled) block("shipment_cancelled", shipmentCancelledReason(c.substatus));
   }
 
   if (group.isPack) {

@@ -9,6 +9,7 @@ import { liveReadDeadline, runShadowReconciliation } from "@/lib/inventory/shado
 import { saveLocation, savePolicy, updateInventorySettings } from "@/lib/inventory/settings";
 import { simulateQuotaTransfer } from "@/lib/inventory/transfer-service";
 import { GatedRemoteTransferExecutor } from "@/lib/inventory/transfer";
+import { pendingConsumption } from "@/lib/stock/reconcile";
 import { updateGroupPolicy, updateStockSettings } from "@/lib/stock/settings";
 import { useTestDatabase } from "./helpers/pg";
 import { seedConnection } from "./helpers/seed";
@@ -364,6 +365,31 @@ describe("Inventory Core — pedidos e compromissos", () => {
     ]);
     expect(await position(p)).toMatchObject({ pending: "2", safe: 8, reliability: "DEGRADED" });
     expect((await openDiscrepancies("RESERVATION_RECONCILIATION")).length).toBe(1);
+  });
+
+  it("envio cancelado no ML com o pedido ainda pago (network_unavailable) vale como cancelamento", async () => {
+    const p = await product(209);
+    await stock(p, 10);
+    await listing("MLB29", p, { qty: 10 });
+    const shipCancelled = async (inboxId: string, shipmentId: string) => {
+      await sql().execute(`UPDATE marketplace_order_inbox SET shipment_id = $2 WHERE id = $1::bigint`, [inboxId, shipmentId]);
+      await sql().execute(`INSERT INTO marketplace_shipments (shipment_id, status, substatus) VALUES ($1, 'cancelled', 'network_unavailable')`, [shipmentId]);
+    };
+    const a = await order("3010", [{ itemId: "MLB29", productId: p, qty: 1 }]);
+    const b = await order("3011", [{ itemId: "MLB29", productId: p, qty: 2 }]);
+    await submission(b, "3011", "SENT");
+    await run();
+    expect((await reservations(p)).map((r) => r.state)).toEqual(["PENDING_ERP", "PENDING_ERP"]);
+    expect((await pendingConsumption(sql(), [p], 7)).get(p)).toBe(1); // o enviado (SENT) já conta como baixado
+    // O ML cancela os dois envios; os pedidos continuam "paid".
+    await shipCancelled(a, "48850969230");
+    await shipCancelled(b, "48850670369");
+    await run();
+    expect((await reservations(p)).map((r) => [r.externalOrderId, r.state])).toEqual([
+      ["3010", "RELEASED"],
+      ["3011", "REQUIRES_RECONCILIATION"],
+    ]);
+    expect((await pendingConsumption(sql(), [p], 7)).get(p)).toBeUndefined();
   });
 
   it("devolução e evento fora de ordem (cancelamento antes do recebimento)", async () => {
