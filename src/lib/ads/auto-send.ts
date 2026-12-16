@@ -3,6 +3,7 @@ import { z } from "zod";
 import { logger } from "../logger";
 import { raiseAlert } from "../marketplace/alerts";
 import { fetchOrderBilling, getOrderBilling, validDocument, type StoredBilling } from "../marketplace/billing";
+import { saleCancelledSql } from "../marketplace/order-status";
 import { submissionJoin } from "../marketplace/orders";
 import { buildNsAdsOrder, getNsBilling, lookupNsCustomer, nsCustomerContext, refreshNsOrderForAds, sendNsOrderToAds } from "../nuvemshop/ads-orders";
 import { clientForConnectedStore, getConnectedStore } from "../nuvemshop/store";
@@ -12,7 +13,7 @@ import { AdsWriteBlockedError, adsEnvironment } from "./client";
 import { getAdsOrderSettings, type AdsOrderSettings, type SalesChannel } from "./commercial";
 import { buildCustomerDraft, createAdsCustomer, createAdsCustomerFromBilling, getAdsCustomer, lookupAdsCustomer, type AdsCustomer, type CustomerDraft } from "./customers";
 import { adsHoursState } from "./hours";
-import { resolveOrderGroup } from "./order-group";
+import { refreshGroupFromMl, resolveOrderGroup } from "./order-group";
 import { buildAdsOrder, type Issue } from "./order-payload";
 import { sendOrderToAds, SubmissionError } from "./order-submission";
 
@@ -183,7 +184,7 @@ async function mlCandidates(sql: Sql, env: string, s: AutoSendSettings, mode: Au
        WHERE sub.status IS NULL
          AND o.ads_import_status IN ('READY_FOR_ADS', 'READY_FOR_MAPPING')
          AND (o.order_status = 'paid' OR o.payment_status = 'approved')
-         AND COALESCE(o.order_status, '') NOT IN ('cancelled', 'invalid')
+         AND NOT ${saleCancelledSql("o")}
          AND COALESCE(o.date_created, o.received_at) > now() - make_interval(days => $2::int)
          AND COALESCE(o.date_created, o.received_at) < now() - make_interval(mins => $3::int)
          AND ${STALE_RESULT("mercadolivre", "o.id::text", "o.updated_at", "$5")}
@@ -210,9 +211,13 @@ async function nsCandidates(sql: Sql, env: string, storeId: string, s: AutoSendS
   ).map((r) => r.id);
 }
 
-async function evaluateMl(sql: Sql, env: string, id: string, settings: AdsOrderSettings | null): Promise<ResultRow> {
+async function evaluateMl(sql: Sql, env: string, id: string, settings: AdsOrderSettings | null, mode: AutoSendMode): Promise<ResultRow> {
   // O comprador e o cliente ficam no pedido principal do pack; a montagem resolve o pack a partir de qualquer membro.
-  const lead = (await resolveOrderGroup(sql, id, { verify: false })).leadId;
+  const group = await resolveOrderGroup(sql, id, { verify: false });
+  // Envio real: a avaliação usa a situação atual no ML (cancelado depois da última leitura não cadastra cliente nem
+  // é enviado). O envio em si relê de novo logo antes do POST (sendOrderToAds).
+  if (mode === "SEND") await refreshGroupFromMl(sql, group);
+  const lead = group.leadId;
   let billing = await getOrderBilling(sql, lead);
   if (!billing) billing = await fetchOrderBilling(sql, lead);
   await ensureCustomerLooked(sql, billing, (doc) => lookupAdsCustomer(sql, doc, lead));
@@ -293,7 +298,7 @@ function sendErrorRow(row: ResultRow, err: unknown): ResultRow {
   if (err instanceof SubmissionError && (err.code === "needs_reconcile" || err.code === "in_progress")) {
     return { ...row, mode: "SEND", decision: "SEND_UNKNOWN", issues: [...row.issues, { code: err.code, message, blocking: true }] };
   }
-  if (err instanceof SubmissionError && (err.code === "not_valid" || err.code === "payload_changed" || err.code === "member_already_sent")) {
+  if (err instanceof SubmissionError && (err.code === "not_valid" || err.code === "payload_changed" || err.code === "member_already_sent" || err.code === "refresh_failed")) {
     return { ...row, mode: "SEND", decision: "BLOCKED", issues: [...row.issues, { code: err.code, message, blocking: true }] };
   }
   return { ...row, mode: "SEND", decision: "ERROR", issues: [...row.issues, { code: err instanceof AdsWriteBlockedError ? "write_blocked" : "send_error", message, blocking: true }] };
@@ -408,7 +413,7 @@ export async function runAdsAutoSend(sql: Sql, opts: { deadline: number; order?:
     if (s.mercadolivre.mode === "OFF" || timeLeft() < 5_000) return;
     const settings = await getAdsOrderSettings(sql, "mercadolivre");
     const r = await runChannel(sql, "mercadolivre", s.mercadolivre.mode, s, await mlCandidates(sql, env, s, s.mercadolivre.mode), timeLeft, {
-      evaluate: (id) => evaluateMl(sql, env, id, settings),
+      evaluate: (id) => evaluateMl(sql, env, id, settings, s.mercadolivre.mode),
       send: (_id, row) => sendMl(sql, row, settings),
       error: (id, err) => errorRow("mercadolivre", env, id, err),
     });

@@ -6,8 +6,8 @@ import type { Sql } from "../sql";
 import { getMarketplaceConfig } from "./config";
 import { PermanentEventError, withReadRetry } from "./errors";
 import { enqueueDerived } from "./events";
-import { resolveProduct, type Resolved } from "./mappings";
-import { adsStatusOf, mappingStatusOf } from "./order-status";
+import { recomputeOrderMapping, resolveProduct, type Resolved } from "./mappings";
+import { adsStatusOf, mappingStatusOf, shipmentCancelledSql } from "./order-status";
 
 /**
  * Pedidos do Mercado Livre — SOMENTE recepção, consulta e armazenamento (fase 5).
@@ -210,9 +210,9 @@ export async function processOrder(sql: Sql, orderId: string): Promise<OrderProc
   const payments = (order.payments ?? []).slice(0, 50);
   const paymentStatus = paymentStatusOf(payments);
   const orderStatus = str(order.status, 40);
-  const ads = adsStatusOf({ orderStatus, paymentStatus, mapping, unmapped });
   const shipmentId = str(order.shipping?.id, 30);
   const shipment = shipmentId ? await fetchShipment(shipmentId) : null;
+  const ads = adsStatusOf({ orderStatus, paymentStatus, mapping, unmapped, shipmentStatus: str(shipment?.status, 40), shipmentSubstatus: str(shipment?.substatus, 60) });
   const statusDetail = typeof order.status_detail === "string" ? order.status_detail : (order.status_detail?.code ?? order.status_detail?.description ?? null);
   const productsAmount = items.reduce((acc, i) => acc + Number(i.unitPrice ?? 0) * Number(i.quantity), 0);
   const shippingAmount =
@@ -329,6 +329,12 @@ export async function processShipment(sql: Sql, shipmentId: string): Promise<Rec
   if (!s) return null;
   const [linked] = await sql.query<{ orderId: string }>(`SELECT marketplace_order_id AS "orderId" FROM marketplace_order_inbox WHERE shipment_id = $1::text LIMIT 1`, [shipmentId]);
   await upsertShipment(sql, s, linked?.orderId ?? null);
+  // Envio cancelado com o pedido ainda "pago": a preparação do pedido passa a BLOQUEADO (ver shipmentCancelledReason).
+  if (s.status === "cancelled") {
+    for (const o of await sql.query<{ id: string }>(`SELECT id::text AS id FROM marketplace_order_inbox WHERE shipment_id = $1::text`, [shipmentId])) {
+      await recomputeOrderMapping(sql, o.id);
+    }
+  }
   const orderId = str(s.order_id, 30) ?? linked?.orderId ?? null;
   let enqueued = false;
   let orderFetched = false;
@@ -426,11 +432,14 @@ export const submissionJoin = (envParam: string) => `LEFT JOIN LATERAL (
            AND s.order_id IN (SELECT p.id FROM marketplace_order_inbox p WHERE p.pack_id = o.pack_id)))
     ORDER BY s.created_at LIMIT 1) sub ON true`;
 // Cancelado no ML depois de ir para a ADS: alerta até a consulta na ADS mostrar o pedido cancelado lá.
-const CANCELLED_AFTER_SEND = `(sub.status IS NOT NULL AND o.order_status IN ('cancelled', 'invalid') AND COALESCE(sub.ads_status, '') NOT ILIKE '%cancel%')`;
+// Envio cancelado no ML com o pedido ainda "pago" também é venda cancelada (ver shipmentCancelledReason).
+const SHIPMENT_CANCELLED = shipmentCancelledSql("o");
+const CANCELLED_AFTER_SEND = `(sub.status IS NOT NULL AND (o.order_status IN ('cancelled', 'invalid') OR ${SHIPMENT_CANCELLED}) AND COALESCE(sub.ads_status, '') NOT ILIKE '%cancel%')`;
 const EFFECTIVE_STATUS = `CASE WHEN ${CANCELLED_AFTER_SEND} THEN 'ADS_SENT_CANCELLED'
   WHEN sub.status = 'SENT' THEN 'ADS_SENT' WHEN sub.status IS NOT NULL THEN 'ADS_SENDING' ELSE o.ads_import_status END`;
 const EFFECTIVE_REASON = `CASE WHEN ${CANCELLED_AFTER_SEND} THEN concat(COALESCE('Pedido ADS ' || sub.ads_pedido_id, 'Envio à ADS'),
-    ' cancelado no Mercado Livre depois do envio: cancele no ADSNET e depois clique em "Consultar resultado na ADS"')
+    CASE WHEN o.order_status IN ('cancelled', 'invalid') THEN ' cancelado no Mercado Livre depois do envio' ELSE ': envio cancelado no Mercado Livre (venda cancelada)' END,
+    ': cancele no ADSNET e depois clique em "Consultar resultado na ADS"')
   WHEN sub.status = 'SENT' THEN concat('Pedido ADS ', sub.ads_pedido_id, ' · ' || sub.ads_status)
   WHEN sub.status = 'UNKNOWN' THEN 'Resultado do envio incerto: consulte o resultado na ADS'
   WHEN sub.status IS NOT NULL THEN 'Envio em andamento' ELSE o.ads_status_reason END`;

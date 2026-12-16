@@ -1,5 +1,6 @@
 import "server-only";
 import { adsEnvironment } from "../ads/client";
+import { saleCancelledSql } from "../marketplace/order-status";
 import type { Sql } from "../sql";
 import { ensurePool, ensureSkus, poolKeyOf } from "./identity";
 import { recordMovement, withPoolLock, type MovementOrigin, type MovementType } from "./ledger";
@@ -225,6 +226,8 @@ async function writeMovements(
 interface OrderLineFact {
   orderId: string;
   orderStatus: string | null;
+  /** Pedido cancelado/inválido ou envio cancelado no ML (saleCancelledSql). */
+  saleCancelled: boolean;
   createdAt: Date;
   mlLastUpdated: Date | null;
   lineKey: string;
@@ -265,7 +268,7 @@ export async function ingestMercadoLivreOrders(sql: Sql, opts: { settings: Inven
   const env = currentAdsEnvironment();
   const now = opts.now ?? new Date();
   const lines = await sql.query<OrderLineFact>(
-    `SELECT o.marketplace_order_id AS "orderId", o.order_status AS "orderStatus", COALESCE(o.date_created, o.received_at) AS "createdAt",
+    `SELECT o.marketplace_order_id AS "orderId", o.order_status AS "orderStatus", ${saleCancelledSql("o")} AS "saleCancelled", COALESCE(o.date_created, o.received_at) AS "createdAt",
             o.ml_last_updated AS "mlLastUpdated", i.line_key AS "lineKey", i.marketplace_item_id AS "itemId", trim_scale(i.quantity)::text AS qty,
             i.mapping_status AS "mappingStatus", i.product_id AS "productId",
             (SELECT json_agg(json_build_object('productId', c.product_id, 'quantity', c.quantity) ORDER BY c.product_id)
@@ -301,7 +304,8 @@ export async function ingestMercadoLivreOrders(sql: Sql, opts: { settings: Inven
     ).map((r) => [r.key, r]),
   );
   for (const l of lines) {
-    const cancelled = ["cancelled", "invalid"].includes(l.orderStatus ?? "");
+    // Envio cancelado no ML com o pedido ainda "pago" também é venda cancelada (16/12/2026, network_unavailable).
+    const cancelled = l.saleCancelled;
     if (l.mappingStatus !== "MAPPED" || !l.productId) {
       if (!cancelled) result.unmapped.push({ orderId: l.orderId, itemId: l.itemId, lineKey: l.lineKey, quantity: l.qty, createdAt: new Date(l.createdAt) });
       continue;

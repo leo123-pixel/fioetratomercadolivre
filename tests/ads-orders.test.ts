@@ -9,7 +9,7 @@ import { buildAdsOrder, externalIdFor } from "@/lib/ads/order-payload";
 import { reconcileSubmission, refreshAdsStatus, sendOrderToAds } from "@/lib/ads/order-submission";
 import { fetchOrderBilling, parseBillingInfo, validDocument } from "@/lib/marketplace/billing";
 import { saveMapping } from "@/lib/marketplace/mappings";
-import { getOrder, listOrders, processOrder } from "@/lib/marketplace/orders";
+import { getOrder, listOrders, processOrder, processShipment } from "@/lib/marketplace/orders";
 import { BASE, makeRequest } from "./helpers/fixtures";
 import { adminCookies } from "./helpers/meli-mock";
 import { order as mlOrder, SELLER } from "./helpers/meli-events-mock";
@@ -50,6 +50,8 @@ interface World {
   mlCalls: { method: string; path: string }[];
   postMode: ("ok" | "timeout" | "400" | "500" | "timeout_created")[];
   nextPedido: number;
+  /** Envios do ML (GET /shipments/{id}); sem cadastro = 404. */
+  shipments: Map<string, Record<string, unknown>>;
   /** GET /packs/{id} do ML falha (indisponível). */
   packDown: boolean;
 }
@@ -58,6 +60,7 @@ interface World {
 function mockWorld(over: Partial<World> = {}): World {
   const w: World = {
     orders: new Map(),
+    shipments: new Map(),
     billing: {
       buyer: {
         billing_info: {
@@ -97,7 +100,8 @@ function mockWorld(over: Partial<World> = {}): World {
           const orders = [...w.orders.values()].filter((x) => String(x.pack_id) === pk[1]).map((x) => ({ id: x.id }));
           return orders.length ? json({ id: Number(pk[1]), status: "released", orders, shipment: { id: 48421550402 } }) : json({ message: "not found" }, 404);
         }
-        if (url.pathname.startsWith("/shipments/")) return json({ message: "not found" }, 404);
+        const sh = url.pathname.match(/^\/shipments\/(\d+)$/);
+        if (sh) return w.shipments.has(sh[1]) ? json(w.shipments.get(sh[1])) : json({ message: "not found" }, 404);
         return json({ message: "não simulado" }, 599);
       }
       if (url.origin === HOM || url.origin === "https://ads.test" || url.origin === "https://adsapi.com.br") {
@@ -314,6 +318,20 @@ describe("validação do pedido", () => {
     expect((await buildAdsOrder(t.sql(), a)).issues.map((i) => i.code)).toContain("payment_not_approved");
     const b = await readyOrder(w, "2000000000000102", { status: "cancelled" });
     expect((await buildAdsOrder(t.sql(), b)).issues.map((i) => i.code)).toContain("order_cancelled");
+  });
+
+  it("envio relê o pedido no ML: cancelado depois da validação não é enviado; ML indisponível não envia", async () => {
+    const w = mockWorld();
+    useHomologation();
+    const id = await readyOrder(w, "2000000000000104");
+    const hash = (await buildAdsOrder(t.sql(), id)).payloadHash!;
+    w.orders.set("2000000000000104", { ...w.orders.get("2000000000000104")!, status: "cancelled" });
+    await expect(sendOrderToAds(t.sql(), id, { payloadHash: hash, requestedBy: "admin:test" })).rejects.toMatchObject({ code: "not_valid" });
+    const b = await readyOrder(w, "2000000000000105");
+    const hashB = (await buildAdsOrder(t.sql(), b)).payloadHash!;
+    w.orders.delete("2000000000000105");
+    await expect(sendOrderToAds(t.sql(), b, { payloadHash: hashB, requestedBy: "admin:test" })).rejects.toMatchObject({ code: "refresh_failed" });
+    expect(w.adsPosts.filter((p) => p.path === "pedidos")).toHaveLength(0);
   });
 
   it("divergência de valores entre itens e total do pedido ML bloqueia", async () => {
@@ -827,7 +845,8 @@ describe("pack com vários pedidos (compra no carrinho)", () => {
     await fetchOrderBilling(t.sql(), first.group.leadId);
 
     // Os dois pedidos apontam o mesmo envio de R$ 5,99: entra uma vez só.
-    await t.sql().execute(`UPDATE marketplace_order_inbox SET shipping_amount = 5.99 WHERE pack_id = $1`, [PACK]);
+    w.shipments.set("48421550402", { id: 48421550402, status: "ready_to_ship", shipping_option: { cost: 5.99 } });
+    for (const id of [LEAD, OTHER]) await processOrder(t.sql(), id);
     const built = await buildAdsOrder(t.sql(), idOther);
     expect(built.issues.filter((i) => i.blocking)).toEqual([]);
     expect(built.externalId).toBe(`P${PACK}`);
@@ -924,6 +943,48 @@ describe("pedido cancelado no ML depois de enviado à ADS", () => {
   });
 });
 
+describe("envio cancelado no ML com o pedido ainda pago (16/12/2026: network_unavailable)", () => {
+  const SHIP = "48850969230";
+  const cancelledShipment = { id: Number(SHIP), status: "cancelled", substatus: "network_unavailable", logistic: { type: "xd_drop_off", mode: "me2" } };
+
+  it("bloqueia a preparação e o envio (manual e automático)", async () => {
+    const w = mockWorld();
+    useHomologation();
+    w.shipments.set(SHIP, cancelledShipment);
+    const id = await readyOrder(w, "2000020252903258", { shipping: { id: Number(SHIP) } });
+    const { order } = (await getOrder(t.sql(), id))!;
+    expect(order).toMatchObject({ orderStatus: "paid", adsImportStatus: "BLOCKED" });
+    expect(order.adsStatusReason).toMatch(/^Envio cancelado no Mercado Livre \(rede de entrega indisponível/);
+    const built = await buildAdsOrder(t.sql(), id);
+    expect(built.ok).toBe(false);
+    expect(built.issues.map((i) => i.code)).toContain("shipment_cancelled");
+    // Mesmo com a preparação gravada como pronta (leitura anterior ao cancelamento), o envio automático não sai.
+    await t.sql().execute(`UPDATE marketplace_order_inbox SET ads_import_status = 'READY_FOR_ADS', date_created = now() - interval '1 hour' WHERE id = $1::bigint`, [id]);
+    w.orders.set("2000020252903258", { ...w.orders.get("2000020252903258")!, date_created: new Date(Date.now() - 3_600_000).toISOString() });
+    await updateAutoSendSettings(t.sql(), { mercadolivre: { mode: "SEND" }, delayMinutes: 0, confirmation: AUTO_SEND_CONFIRMATION }, "admin:test");
+    await runAdsAutoSend(t.sql(), { deadline: Date.now() + 120_000 });
+    expect(w.adsPosts).toHaveLength(0);
+  });
+
+  it("webhook do envio cancelado bloqueia o pedido; se já foi à ADS, vira alerta", async () => {
+    const w = mockWorld();
+    useHomologation();
+    w.shipments.set(SHIP, { ...cancelledShipment, status: "ready_to_ship", substatus: null });
+    const id = await readyOrder(w, "2000020252903258", { shipping: { id: Number(SHIP) } });
+    const built = await buildAdsOrder(t.sql(), id);
+    expect(built.ok).toBe(true);
+    await sendOrderToAds(t.sql(), id, { payloadHash: built.payloadHash!, requestedBy: "admin:test" });
+
+    w.shipments.set(SHIP, cancelledShipment);
+    await processShipment(t.sql(), SHIP);
+    const [row] = await t.sql().query<{ ads: string }>(`SELECT ads_import_status AS ads FROM marketplace_order_inbox WHERE id = $1::bigint`, [id]);
+    expect(row.ads).toBe("BLOCKED");
+    const list = await listOrders(t.sql(), { adsStatus: "ADS_SENT_CANCELLED" });
+    expect(list.items.map((o) => o.id)).toEqual([id]);
+    expect(list.items[0].adsStatusReason).toMatch(/^Pedido ADS 9001: envio cancelado no Mercado Livre \(venda cancelada\): cancele no ADSNET/);
+  });
+});
+
 describe("envio automático à ADS (simulação)", () => {
   const simulate = async (on = true) => {
     await updateAutoSendSettings(t.sql(), { mercadolivre: { mode: on ? "SIMULATE" : "OFF" }, delayMinutes: 0 }, "admin:test");
@@ -995,7 +1056,12 @@ describe("envio automático à ADS (envio real)", () => {
     t.sql().query<{ decision: string; mode: string; pedido: number | null; issues: { code: string }[] }>(
       `SELECT decision, mode, ads_pedido_id AS pedido, issues FROM ads_auto_send_results ORDER BY id`,
     );
-  const recent = (id: string) => t.sql().execute(`UPDATE marketplace_order_inbox SET date_created = now() - interval '1 hour' WHERE id = $1::bigint`, [id]);
+  // Pedido recente no ML (a releitura antes do envio regrava a data vinda do ML) e no integrador.
+  const recent = async (id: string, w: World) => {
+    const when = new Date(Date.now() - 3_600_000).toISOString();
+    for (const [k, o] of w.orders) w.orders.set(k, { ...o, date_created: when });
+    await t.sql().execute(`UPDATE marketplace_order_inbox SET date_created = $2::timestamptz WHERE id = $1::bigint`, [id, when]);
+  };
   const posts = (w: World, path: string) => w.adsPosts.filter((p) => p.path === path);
 
   it("ligar o envio real exige a frase de confirmação", async () => {
@@ -1012,7 +1078,7 @@ describe("envio automático à ADS (envio real)", () => {
     const w = mockWorld();
     useHomologation();
     const id = await readyOrder(w);
-    await recent(id);
+    await recent(id, w);
     const r = await send();
     expect(r.sent.mercadolivre).toBe(1);
     expect(posts(w, "pedidos")).toHaveLength(1);
@@ -1032,7 +1098,7 @@ describe("envio automático à ADS (envio real)", () => {
     const id = await readyOrder(w);
     w.clientes.length = 0;
     await t.sql().execute(`DELETE FROM ads_customers`);
-    await recent(id);
+    await recent(id, w);
     await updateAutoSendSettings(t.sql(), { mercadolivre: { mode: "SIMULATE" }, delayMinutes: 0 }, "admin:test");
     await runAdsAutoSend(t.sql(), { deadline: Date.now() + 60_000 });
     expect((await results())[0].decision).toBe("WOULD_CREATE_CUSTOMER");
@@ -1048,8 +1114,8 @@ describe("envio automático à ADS (envio real)", () => {
     useHomologation();
     const a = await readyOrder(w, "2000019348156016");
     const b = await readyOrder(w, "2000019348156017");
-    await recent(a);
-    await recent(b);
+    await recent(a, w);
+    await recent(b, w);
     w.postMode.push("400");
     await send();
     expect(posts(w, "pedidos")).toHaveLength(1); // o segundo não foi tentado neste ciclo
@@ -1063,11 +1129,30 @@ describe("envio automático à ADS (envio real)", () => {
     expect((await results()).map((x) => x.decision).sort()).toEqual(["SEND_FAILED", "SENT"]);
   });
 
+  it("cancelado no ML depois da última leitura: relê antes de enviar, não cadastra cliente nem envia", async () => {
+    const w = mockWorld();
+    useHomologation();
+    const id = await readyOrder(w);
+    w.clientes.length = 0;
+    await t.sql().execute(`DELETE FROM ads_customers`);
+    await recent(id, w);
+    // O ML cancelou, mas o evento ainda não foi processado: no integrador o pedido continua pago.
+    const [orderId] = [...w.orders.keys()];
+    w.orders.set(orderId, { ...w.orders.get(orderId)!, status: "cancelled" });
+    await send();
+    expect(w.adsPosts).toHaveLength(0);
+    const [row] = await results();
+    expect(row.decision).toBe("BLOCKED");
+    expect(row.issues.map((i) => i.code)).toContain("order_cancelled");
+    const [o] = await t.sql().query<{ status: string }>(`SELECT order_status AS status FROM marketplace_order_inbox WHERE id = $1::bigint`, [id]);
+    expect(o.status).toBe("cancelled");
+  });
+
   it("timeout na ADS: resultado incerto, alerta e nunca é reenviado sozinho", async () => {
     const w = mockWorld();
     useHomologation();
     const id = await readyOrder(w);
-    await recent(id);
+    await recent(id, w);
     w.postMode.push("timeout");
     await send();
     expect((await results())[0]).toMatchObject({ decision: "SEND_UNKNOWN" });
@@ -1083,8 +1168,8 @@ describe("envio automático à ADS (envio real)", () => {
     useHomologation();
     const a = await readyOrder(w, "2000019348156016");
     const b = await readyOrder(w, "2000019348156017");
-    await recent(a);
-    await recent(b);
+    await recent(a, w);
+    await recent(b, w);
     expect((await send({ maxSendsPerTick: 1 })).sent.mercadolivre).toBe(1);
     expect(posts(w, "pedidos")).toHaveLength(1);
     expect((await send({ maxSendsPerTick: 1 })).sent.mercadolivre).toBe(1);

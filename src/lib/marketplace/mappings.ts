@@ -77,16 +77,17 @@ export async function resolveProduct(
 
 /** Recalcula mapeamento e status de preparação do pedido a partir dos itens gravados. */
 export async function recomputeOrderMapping(sql: Sql, orderInboxId: string): Promise<{ mappingStatus: string; adsImportStatus: string } | null> {
-  const [o] = await sql.query<{ orderStatus: string | null; paymentStatus: string | null; total: number; unmapped: number; ads: string }>(
+  const [o] = await sql.query<{ orderStatus: string | null; paymentStatus: string | null; total: number; unmapped: number; ads: string; shipmentStatus: string | null; shipmentSubstatus: string | null }>(
     `SELECT o.order_status AS "orderStatus", o.payment_status AS "paymentStatus", o.ads_import_status AS ads,
+            sh.status AS "shipmentStatus", sh.substatus AS "shipmentSubstatus",
             (SELECT count(*)::int FROM marketplace_order_items i WHERE i.order_id = o.id) AS total,
             (SELECT count(*)::int FROM marketplace_order_items i WHERE i.order_id = o.id AND i.mapping_status = 'UNMAPPED') AS unmapped
-     FROM marketplace_order_inbox o WHERE o.id = $1::bigint`,
+     FROM marketplace_order_inbox o LEFT JOIN marketplace_shipments sh ON sh.shipment_id = o.shipment_id WHERE o.id = $1::bigint`,
     [orderInboxId],
   );
   if (!o) return null;
   const mapping = mappingStatusOf(o.total, o.unmapped);
-  const ads = adsStatusOf({ orderStatus: o.orderStatus, paymentStatus: o.paymentStatus, mapping, unmapped: o.unmapped });
+  const ads = adsStatusOf({ orderStatus: o.orderStatus, paymentStatus: o.paymentStatus, mapping, unmapped: o.unmapped, shipmentStatus: o.shipmentStatus, shipmentSubstatus: o.shipmentSubstatus });
   // ERROR só é sobrescrito por uma nova leitura do pedido, não por um remapeamento.
   const next = o.ads === "ERROR" ? "ERROR" : ads.status;
   await sql.execute(
