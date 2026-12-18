@@ -4,7 +4,7 @@ import { useRouter } from "next/navigation";
 import { Fragment, useEffect, useState } from "react";
 import { ProductPicker } from "@/app/(admin)/pedidos/ProductPicker";
 import { api, errorText } from "@/lib/client-api";
-import { formatMoney } from "@/lib/format";
+import { formatDateTime, formatMoney } from "@/lib/format";
 import { CONFIDENCE_LABEL, CRITERION_LABEL, LINK_STATUS, nsStockLabel, optionLabel } from "../../NuvemshopTabs";
 import { HistoryList, LevelsTable } from "../VariantDetail";
 
@@ -38,6 +38,10 @@ export interface Row {
   suggestionConfidence: string | null;
   duplicateSku: boolean;
   duplicateGtin: boolean;
+  stockReason: string | null;
+  stockReasonCode: string | null;
+  stockTarget: string | null;
+  stockEvaluatedAt: string | null;
   adsQuantity: string | null;
   adsStatus: string | null;
   safeSellable: number | null;
@@ -246,6 +250,38 @@ export function MappingPanel(props: {
     return `?${u.toString()}`;
   };
 
+  // Só ofereça a divisão quando o operador abriu o grupo completo de vínculos simples.
+  const group = props.rows[0];
+  const canSplit = props.filter === "linked" && group?.linkProductId && group.linkAdsProductId != null &&
+    props.q === String(group.linkAdsProductId) && props.total === props.rows.length && props.total > 1 &&
+    props.rows.every((r) => r.linkProductId === group.linkProductId && !r.isKit && !r.componentCount) &&
+    props.rows.some((r) => r.stockReasonCode === "ALLOCATION_REQUIRED");
+
+  async function splitGroup() {
+    if (!canSplit) return;
+    setBusy(true);
+    setMsg(null);
+    const url = `/api/stock-sync/groups/${group.linkProductId}`;
+    try {
+      const check = await api<{ policy: { allocationMode: string } | null; listings: { itemId: string }[] }>(url);
+      if (!check.ok) return setMsg({ kind: "error", text: errorText(check) });
+      if (check.data.policy?.allocationMode === "SPLIT_EVEN") {
+        return setMsg({ kind: "success", text: "Divisão já configurada. Confira a próxima avaliação de estoque." });
+      }
+      const ml = check.data.listings.map((l) => l.itemId).join(", ");
+      const warning = ml ? ` A regra também vale para os anúncios do Mercado Livre vinculados ao produto (${ml}).` : "";
+      if (!window.confirm(`Confirma que as ${props.total} variantes usam o mesmo produto físico ADS #${group.linkAdsProductId}? A cota de cada canal será dividida igualmente entre seus anúncios, arredondada para baixo.${warning} A próxima automação poderá alterar os saldos.`)) return;
+      const result = await api(url, { method: "PATCH", body: { allocationMode: "SPLIT_EVEN" } });
+      if (!result.ok) return setMsg({ kind: "error", text: errorText(result) });
+      setMsg({ kind: "success", text: "Divisão salva. O alerta reflete a última avaliação e será atualizado no próximo cálculo." });
+      router.refresh();
+    } catch {
+      setMsg({ kind: "error", text: "Sem confirmação do servidor. Confira a regra do grupo antes de repetir." });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function bulk() {
     setBusy(true);
     setMsg(null);
@@ -276,6 +312,13 @@ export function MappingPanel(props: {
       {msg && (
         <div className={`alert ${msg.kind}`} role={msg.kind === "error" ? "alert" : "status"}>
           {msg.text}
+        </div>
+      )}
+      {canSplit && (
+        <div className="alert warn">
+          <p>Confira as {props.total} variantes do produto ADS #{group.linkAdsProductId} abaixo. Corrija vínculos incorretos antes de dividir.
+          A regra vale para o grupo nos dois canais. Quando a cota for menor que o número de variantes, a parcela será zero.</p>
+          <button type="button" className="btn btn-secondary" disabled={busy} onClick={splitGroup}>Revisar e dividir igualmente</button>
         </div>
       )}
       <nav className="tabs" aria-label="Filtros">
@@ -376,6 +419,17 @@ export function MappingPanel(props: {
                       <td>{r.price ? formatMoney(r.price) : "—"}</td>
                       <td>
                         <span className={`chip ${stock.tone}`}>{stock.text}</span>
+                        {r.stockEvaluatedAt && (
+                          <div style={{ minWidth: 210, whiteSpace: "normal" }}>
+                            <span className="chip warn">Bloqueado</span> {formatDateTime(r.stockEvaluatedAt)}
+                            <div>{r.stockReason ?? r.stockReasonCode ?? "Sem motivo registrado"}</div>
+                            {r.stockTarget != null && <div>Alvo calculado: {r.stockTarget}</div>}
+                            {r.stockReasonCode === "INCREASE_BLOCKED" && <a href="/estoque/controle-central?aba=reconciliacoes">Conferir cotas e reservas</a>}
+                            {r.stockReasonCode === "ALLOCATION_REQUIRED" && r.linkAdsProductId && (
+                              <a href={`/nuvemshop/produtos/vinculacao?filter=linked&q=${r.linkAdsProductId}`}>Revisar vínculos ADS #{r.linkAdsProductId}</a>
+                            )}
+                          </div>
+                        )}
                         {r.adsQuantity !== null && (
                           <small className="muted">
                             <br />

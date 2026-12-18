@@ -20,6 +20,8 @@ const FILTER_LABELS: Record<VariantFilter, string> = {
   no_sku: "Sem SKU",
   no_gtin: "Sem GTIN",
   stock_divergent: "Com divergência de estoque",
+  stock_blocked: "Estoque bloqueado na última avaliação",
+  stock_zero: "Nuvemshop zerada com saldo na ADS",
   stock_above: "Estoque acima da ADS",
   write_failed: "Falha ao gravar (24 h)",
   ads_stale: "Saldo ADS sem atualização (24 h)",

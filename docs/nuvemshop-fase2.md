@@ -255,3 +255,14 @@ automações pausadas.
 - Código: reverter o deploy; a migration só criou tabelas `nuvemshop_*` (podem ficar). Com a automação DISABLED o
   Inventory Core volta exatamente ao comportamento da Fase 1 e o ML não é afetado.
 - Valores já escritos na loja ficam como estão (histórico em `nuvemshop_write_jobs` / `nuvemshop_write_attempts` com o valor anterior de cada variante).
+
+## Como investigar estoque zerado no painel
+
+Em **Painel → Alertas de estoque**, consulte a última avaliação da Nuvemshop e a última gravação bem-sucedida do integrador. Os horários se referem à loja inteira. Uma avaliação pode terminar sem gravações quando os saldos já coincidem ou quando há bloqueios. Ajustes feitos diretamente na loja podem aparecer na leitura seguinte sem gerar uma gravação do integrador.
+
+- **Zerada com saldo na ADS** compara o estoque controlado da variante vinculada à última quantidade conhecida no depósito. Reservas, cotas ou kits podem justificar a diferença.
+- **Estoque bloqueado** mostra o motivo, o alvo quando calculado e o horário da última avaliação de cada variante. A mesma variante pode aparecer nos dois filtros.
+- **Vários vínculos**. Abra “Revisar vínculos ADS” e confira o produto físico e as opções de cada variante. Corrija vínculos errados. Para um grupo completo de variantes simples do mesmo produto, “Revisar e dividir igualmente” permite confirmar a regra do grupo. A regra também afeta a divisão dentro do Mercado Livre. Por exemplo, uma cota de 5 para duas variantes disponibiliza 2 por variante. A sobra fica de fora. A próxima avaliação atualiza o motivo.
+- **Aumento bloqueado pelo sincronizador do ML**. Verifique a exposição e os pedidos nos dois canais antes de mudar a responsabilidade pelo saldo. Dividir a cota entre variantes não transfere unidades de um canal para outro. A proteção da seção 7 continua ativa.
+
+Em **Estoque central → Reconciliações**, a consulta ao vivo prioriza os saldos mais antigos e, dentro da mesma janela de cinco minutos, os produtos zerados na Nuvemshop. Após um erro 504, confira o histórico antes de repetir. Uma nova execução com a trava adquirida marca como falhas as execuções ainda abertas há mais de dez minutos. A data de término nesses casos indica o momento da detecção. O modo sombra não altera o estoque nas lojas.

@@ -91,12 +91,24 @@ export function RunButton() {
   async function run() {
     setBusy(true);
     setMsg(null);
-    const r = await api<{ status: string; summary: { pools?: number; remoteWrites?: number; discrepancies?: { opened?: number; resolved?: number } } }>("/api/inventory/runs", { body: { live } });
-    setBusy(false);
-    if (!r.ok) return setMsg({ tone: "error", text: errorText(r) });
-    const s = r.data.summary;
-    setMsg({ tone: "success", text: `Reconciliação ${r.data.status}: ${s.pools ?? 0} pool(s), ${s.discrepancies?.opened ?? 0} divergência(s) nova(s), ${s.discrepancies?.resolved ?? 0} resolvida(s). Escritas remotas: ${s.remoteWrites ?? 0}.` });
-    router.refresh();
+    const timeout = "A resposta demorou demais (504). Confira o histórico abaixo antes de repetir. A execução pode ter gravado dados parciais no Controle Central.";
+    try {
+      const r = await api<{ status: string; summary: { processedProducts: number; products: number; liveRead?: { read: number } | null } }>("/api/inventory/runs", { body: { live } });
+      if (!r.ok) return setMsg({ tone: "error", text: r.status === 504 ? timeout : errorText(r) });
+      const s = r.data.summary;
+      const partial = r.data.status === "PARTIAL";
+      const limited = s.liveRead && s.liveRead.read < s.products;
+      const source = s.liveRead ? ` Produtos com tentativa de leitura ao vivo na ADS: ${s.liveRead.read} de ${s.products}.` : " Fonte: cache da ADS.";
+      setMsg({
+        tone: partial || limited ? "warn" : "success",
+        text: `Reconciliação ${partial ? "parcial" : "concluída"}. Produtos processados: ${s.processedProducts} de ${s.products}.${source} Nenhum estoque externo foi alterado.`,
+      });
+    } catch {
+      setMsg({ tone: "error", text: "Conexão interrompida. Confira o histórico antes de repetir a reconciliação." });
+    } finally {
+      setBusy(false);
+      router.refresh();
+    }
   }
   return (
     <div>

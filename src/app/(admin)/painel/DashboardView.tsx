@@ -62,6 +62,8 @@ export function DashboardView({ d }: { d: DashboardData }) {
   const ns = d.stockAlerts.nuvemshop;
   const stockAlerts = [
     { n: ml.aboveAds, text: "anúncio(s) do Mercado Livre com estoque ACIMA da ADS — risco de vender sem ter", href: "/anuncios/vinculacao?filter=above_ads", tone: "danger" },
+    { n: ns?.stockBlocked ?? 0, text: "variante(s) da Nuvemshop com estoque bloqueado na última avaliação — ver motivos", href: "/nuvemshop/produtos/vinculacao?filter=stock_blocked", tone: "warn" },
+    { n: ns?.stockZero ?? 0, text: "variante(s) zerada(s) na Nuvemshop com saldo na última leitura da ADS — confira reservas e bloqueios", href: "/nuvemshop/produtos/vinculacao?filter=stock_zero", tone: "warn" },
     { n: ns?.stockAbove ?? 0, text: "variante(s) da Nuvemshop com estoque ACIMA da ADS — risco de vender sem ter", href: "/nuvemshop/produtos/vinculacao?filter=stock_above", tone: "danger" },
     { n: ml.syncFailed, text: "anúncio(s) do Mercado Livre com falha ao atualizar estoque ou preço (últimas 24 h)", href: "/anuncios/vinculacao?filter=sync_failed", tone: "danger" },
     { n: ns?.writeFailed ?? 0, text: "variante(s) da Nuvemshop com falha ao gravar estoque ou preço (últimas 24 h)", href: "/nuvemshop/produtos/vinculacao?filter=write_failed", tone: "danger" },
@@ -80,7 +82,7 @@ export function DashboardView({ d }: { d: DashboardData }) {
           <p className="breadcrumb">Lopes Cosméticos</p>
           <h1>Painel</h1>
         </div>
-        <span className="muted">Atualizado em {formatDateTime(d.generatedAt)} · dados do Mercado Livre e da ADS</span>
+        <span className="muted">Atualizado em {formatDateTime(d.generatedAt)} · ADS, Mercado Livre{ns ? " e Nuvemshop" : ""}</span>
       </div>
 
       <section className="dash-status" aria-label="Situação do sistema">
@@ -90,13 +92,19 @@ export function DashboardView({ d }: { d: DashboardData }) {
         <span className={`chip ${auto.adsHours.open ? "ok" : "warn"}`} title={auto.adsHours.label}>
           ADS: {auto.adsHours.open ? "dentro do horário" : "fora do horário (automação em pausa)"}
         </span>
-        <span className={`chip ${auto.stock.active ? "ok" : ""}`}>Estoque automático: {auto.stock.active ? `a cada ${auto.stock.intervalMin} min` : "desligado"}</span>
+        <span className={`chip ${auto.stock.active ? "ok" : ""}`}>Estoque ML: {auto.stock.active ? `a cada ${auto.stock.intervalMin} min` : "desligado"}</span>
         <span className={`chip ${auto.price.active ? "ok" : ""}`}>Preço automático: {auto.price.active ? `a cada ${auto.price.intervalMin} min` : "desligado"}</span>
-        <span className="chip">Último ciclo: {d.lastTickAt ? formatDateTime(d.lastTickAt) : "—"}</span>
+        <span className="chip">Ciclo geral: {d.lastTickAt ? formatDateTime(d.lastTickAt) : "—"}</span>
       </section>
 
       <section className={`card dash-stock-alerts ${stockAlerts.length ? (critical ? "danger" : "warn") : "ok"}`} aria-labelledby="dash-stock-alerts">
         <h2 id="dash-stock-alerts">Alertas de estoque</h2>
+        {ns && (
+          <p className="muted">
+            <a href="/nuvemshop/automacoes">Estoque Nuvemshop</a> · última avaliação {ns.evaluatedAt ? formatDateTime(ns.evaluatedAt) : "sem registro"}
+            {" · "}última gravação confirmada {ns.writtenAt ? formatDateTime(ns.writtenAt) : "sem registro"}
+          </p>
+        )}
         {stockAlerts.length ? (
           <ul className="dash-list">
             {stockAlerts.map((a) => (
@@ -109,7 +117,7 @@ export function DashboardView({ d }: { d: DashboardData }) {
             ))}
           </ul>
         ) : (
-          <p className="muted">Nenhum alerta: estoques do Mercado Livre{ns ? " e da Nuvemshop" : ""} sem excesso sobre a ADS, sem falhas de atualização e com saldo da ADS atualizado.</p>
+          <p className="muted">Nenhum alerta de estoque nas últimas leituras disponíveis.</p>
         )}
       </section>
 

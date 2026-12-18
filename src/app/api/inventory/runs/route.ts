@@ -9,7 +9,9 @@ import { actorOf } from "../_shared";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+// O prazo de 50 s limita o início de novos produtos. Reserve tempo para finalizar
+// propostas, divergências e histórico sem ultrapassar a trava de 90 s.
+export const maxDuration = 85;
 
 const body = z
   .object({

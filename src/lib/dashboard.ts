@@ -38,17 +38,26 @@ export interface DashboardData {
   /** Alertas de estoque do topo do painel (contagens; cada um leva à lista filtrada). Nuvemshop null = sem loja. */
   stockAlerts: {
     ml: { aboveAds: number; syncFailed: number; adsStale: number };
-    nuvemshop: { stockAbove: number; writeFailed: number; adsStale: number } | null;
+    nuvemshop: { evaluatedAt: string | null; writtenAt: string | null; stockAbove: number; stockZero: number; stockBlocked: number; writeFailed: number; adsStale: number } | null;
   };
 }
 
-const NS_ALERT_FILTERS = ["stock_above", "write_failed", "ads_stale"] as const;
+const NS_ALERT_FILTERS = ["stock_above", "stock_zero", "stock_blocked", "write_failed", "ads_stale"] as const;
 
 async function nuvemshopAlerts(sql: Sql): Promise<DashboardData["stockAlerts"]["nuvemshop"]> {
   const store = await getLatestStore(sql);
   if (!store) return null;
-  const c = await countVariantFilters(sql, store.storeId, NS_ALERT_FILTERS);
-  return { stockAbove: c.stock_above ?? 0, writeFailed: c.write_failed ?? 0, adsStale: c.ads_stale ?? 0 };
+  const [c, [activity]] = await Promise.all([
+    countVariantFilters(sql, store.storeId, NS_ALERT_FILTERS),
+    sql.query<{ evaluated: Date | null; written: Date | null }>(
+      `SELECT max(evaluated_at) AS evaluated, max(last_written_at) AS written
+       FROM nuvemshop_sync_variants WHERE store_id = $1 AND kind = 'STOCK'`, [store.storeId]),
+  ]);
+  return {
+    evaluatedAt: activity.evaluated?.toISOString() ?? null,
+    writtenAt: activity.written?.toISOString() ?? null,
+    stockBlocked: c.stock_blocked ?? 0, stockZero: c.stock_zero ?? 0, stockAbove: c.stock_above ?? 0, writeFailed: c.write_failed ?? 0, adsStale: c.ads_stale ?? 0,
+  };
 }
 
 const TZ = ADS_TIMEZONE;
