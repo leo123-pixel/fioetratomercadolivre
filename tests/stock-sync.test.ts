@@ -15,7 +15,7 @@ import { discoverLegacyListings } from "@/lib/stock/legacy";
 import { confirmLink } from "@/lib/stock/links";
 import { resetMultigetFallback } from "@/lib/meli/items";
 import { isValidGtin } from "@/lib/stock/matching";
-import { processStockJobs, runAutoStockSync, runPreview, runStockSyncTick, validateProposals, applyProposals, type ProposalView } from "@/lib/stock/reconcile";
+import { processStockJobs, runAutoStockSync, runPreview, runStockSyncTick, validateProposals, applyProposals, writeEchoesTarget, type ProposalView } from "@/lib/stock/reconcile";
 import { updateGroupPolicy, updateStockSettings } from "@/lib/stock/settings";
 import { BASE, makeRequest } from "./helpers/fixtures";
 import { adminCookies } from "./helpers/meli-mock";
@@ -560,6 +560,27 @@ describe("simulação, confirmação e aplicação", () => {
     m.state.putModes = ["ignore"];
     const out = await approve([(await preview()).proposals[0].id]);
     expect(out.jobs[0]).toMatchObject({ status: "DIVERGED", appliedQuantity: 25, errorCode: "NOT_REFLECTED" });
+  });
+
+  it("25b. MLB User Product: anúncio confirma a quantidade, mas o saldo do User Product atrasa → SUCCEEDED (READBACK_LAG)", async () => {
+    const m = await setup([item("MLB1", { user_product_id: "MLBU1", available_quantity: 3 })], [{ produtoId: 100, estoque: 2 }]);
+    m.state.upStock.set("MLBU1", { locations: [{ type: "selling_address", quantity: 3 }], version: 1 });
+    await discover();
+    await link("MLB1", await product(100));
+    m.state.putModes = ["up_lag"];
+    const out = await approve([(await preview()).proposals[0].id]);
+    expect(out.jobs[0]).toMatchObject({ status: "SUCCEEDED", beforeQuantity: 3, appliedQuantity: 2, errorCode: "READBACK_LAG" });
+    const evs = await t.sql().query<{ e: string }>(`SELECT event_type AS e FROM stock_sync_history WHERE job_id IS NOT NULL ORDER BY id`);
+    expect(evs.map((x) => x.e)).toContain("sync_succeeded");
+  });
+
+  it("25c. resposta da gravação só confirma quando traz a quantidade pedida", () => {
+    expect(writeEchoesTarget({ operation: "PUT_ITEM_QUANTITY" }, { id: "MLB1", available_quantity: 2 }, "", 2)).toBe(true);
+    expect(writeEchoesTarget({ operation: "PUT_ITEM_QUANTITY" }, { id: "MLB1", available_quantity: 3 }, "", 2)).toBe(false);
+    expect(writeEchoesTarget({ operation: "PUT_ITEM_QUANTITY" }, { ok: true }, "", 2)).toBe(false);
+    expect(writeEchoesTarget({ operation: "PUT_ITEM_VARIATION_QUANTITY" }, { variations: [{ id: 7, available_quantity: 2 }, { id: 8, available_quantity: 9 }] }, "7", 2)).toBe(true);
+    expect(writeEchoesTarget({ operation: "PUT_ITEM_VARIATION_QUANTITY" }, { variations: [{ id: 7, available_quantity: 5 }] }, "7", 2)).toBe(false);
+    expect(writeEchoesTarget({ operation: "PUT_UP_STOCK_SELLING_ADDRESS" }, { quantity: 2 }, "", 2)).toBe(false);
   });
 
   it("26. retentativas: erro 500 reagenda; timeout já aplicado é confirmado pela leitura", async () => {
