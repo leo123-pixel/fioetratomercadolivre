@@ -536,6 +536,37 @@ describe("Estoque automático (fluxo com Inventory Core)", () => {
     expect(ns.stockOf(100)).toBe(Number(it.target));
   });
 
+  it("painel: exibe o bloqueio com saldo positivo e limpa após nova avaliação de estoque", async () => {
+    const { recordVariantDecision } = await import("@/lib/nuvemshop/automation");
+    const { listVariants } = await import("@/lib/nuvemshop/queries");
+    const { getDashboard } = await import("@/lib/dashboard");
+    await scenario({ ads: 7, nsStock: 8 });
+    const blocked = { storeId: NS_STORE, variantId: "100", kind: "STOCK" as const, decision: "BLOCKED", reasonCode: "ALLOCATION_REQUIRED", reason: "Revisar divisão", target: null, remote: "8" };
+    await recordVariantDecision(sql(), blocked);
+    await recordVariantDecision(sql(), { ...blocked, kind: "PRICE", decision: "IN_SYNC" });
+    expect((await getDashboard(sql())).stockAlerts.nuvemshop).toMatchObject({ stockBlocked: 1, evaluatedAt: expect.any(String), writtenAt: null });
+    const result = await listVariants(sql(), { storeId: NS_STORE, filter: "stock_blocked" });
+    expect(result.items).toMatchObject([{ stockReason: blocked.reason, stockReasonCode: blocked.reasonCode }]);
+    await recordVariantDecision(sql(), { ...blocked, decision: "IN_SYNC", reason: null, reasonCode: null });
+    expect((await getDashboard(sql())).stockAlerts.nuvemshop?.stockBlocked).toBe(0);
+  });
+
+  it("painel: loja zerada com saldo ADS, até a reposição ou esgotamento na ADS", async () => {
+    const { getDashboard } = await import("@/lib/dashboard");
+    const { listVariants } = await import("@/lib/nuvemshop/queries");
+    const { runShadowReconciliation } = await import("@/lib/inventory/shadow");
+    await scenario({ ads: 7, nsStock: 0 });
+    await runShadowReconciliation(sql(), { requestedBy: ACTOR });
+    const alerts = async () => (await getDashboard(sql())).stockAlerts.nuvemshop;
+    expect(await alerts()).toMatchObject({ stockAbove: 0, stockZero: 1 });
+    expect((await listVariants(sql(), { storeId: NS_STORE, filter: "stock_zero" })).items).toHaveLength(1);
+    await sql().execute(`UPDATE nuvemshop_variants SET stock = 7 WHERE variant_id = 100`);
+    expect((await alerts())?.stockZero).toBe(0);
+    await sql().execute(`UPDATE nuvemshop_variants SET stock = 0 WHERE variant_id = 100`);
+    await sql().execute(`UPDATE inventory_pools SET ads_quantity = 0`);
+    expect((await alerts())?.stockZero).toBe(0);
+  });
+
   it("alertas do painel: loja acima da ADS, gravação com falha e saldo ADS sem atualização há 24 h", async () => {
     const { countVariantFilters } = await import("@/lib/nuvemshop/queries");
     const { getDashboard } = await import("@/lib/dashboard");
@@ -551,7 +582,7 @@ describe("Estoque automático (fluxo com Inventory Core)", () => {
       [NS_STORE],
     );
     expect(await countVariantFilters(sql(), NS_STORE, filters)).toEqual({ stock_above: 1, write_failed: 1, ads_stale: 1 });
-    expect((await getDashboard(sql())).stockAlerts.nuvemshop).toEqual({ stockAbove: 1, writeFailed: 1, adsStale: 1 });
+    expect((await getDashboard(sql())).stockAlerts.nuvemshop).toMatchObject({ stockBlocked: 0, stockZero: 0, stockAbove: 1, writeFailed: 1, adsStale: 1 });
     // Uma gravação posterior com sucesso tira o alerta de falha; loja igual à ADS tira o de excesso.
     await sql().execute(
       `INSERT INTO nuvemshop_write_jobs (kind, store_id, nuvemshop_product_id, variant_id, lock_key, status, mode, target_value, expires_at, idempotency_key, created_at, created_by)

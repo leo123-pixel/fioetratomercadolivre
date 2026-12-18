@@ -94,6 +94,10 @@ export async function runShadowReconciliation(sql: Sql, opts: ShadowRunOptions):
   const correlationId = randomUUID();
   let runId = "";
   try {
+    // Com a trava adquirida, encerre registros abandonados além da duração máxima do worker.
+    await sql.execute(`UPDATE inventory_reconciliation_runs SET status = 'FAILED',
+      finished_at = now(), error_message = 'Execução sem confirmação de término após 10 minutos. Confira os resultados parciais.'
+      WHERE status = 'RUNNING' AND started_at < now() - interval '10 minutes'`);
     [{ id: runId }] = await sql.query<{ id: string }>(
       `INSERT INTO inventory_reconciliation_runs (source, requested_by, correlation_id) VALUES ($1::text, $2::text, $3::text) RETURNING id::text AS id`,
       [opts.live ? "ADS_LIVE" : "ADS_CACHE", opts.requestedBy, correlationId],
@@ -269,7 +273,11 @@ async function execute(sql: Sql, runId: string, correlationId: string, opts: Sha
       [productIds],
     );
     for (const r of reads) seen(r.productId, r.at);
-    const order = [...productIds].sort((a, b) => (lastRead.get(a) ?? 0) - (lastRead.get(b) ?? 0) || a - b);
+    // Priorize zerados na mesma janela de 5 minutos, sem deixar saldos antigos para trás.
+    const empty = new Set(nsListings.filter((l) => l.status !== "closed" && l.announced === 0).flatMap((l) => l.components.map((c) => c.productId)));
+    const ageGroup = (id: number) => Math.floor((lastRead.get(id) ?? 0) / 300_000);
+    const order = [...productIds].sort((a, b) => ageGroup(a) - ageGroup(b) || Number(empty.has(b)) - Number(empty.has(a))
+      || (lastRead.get(a) ?? 0) - (lastRead.get(b) ?? 0) || a - b);
     const fetched = await fetchLiveStocks(order.slice(0, settings.liveAdsMaxProducts).map((id) => skus.get(id)!), liveReadDeadline(opts.deadline, productIds.length));
     live = fetched.live;
     liveSkipped = fetched.skipped;
@@ -384,6 +392,12 @@ async function execute(sql: Sql, runId: string, correlationId: string, opts: Sha
   const splitModeOf = (id: number) => policies.get(id)?.splitMode ?? "EXCLUSIVE";
   const targets = distributeWithinChannel(mlQuota, listingPools.map((l) => ({ key: l.key, components: l.components, maxQuantity: l.maxQuantity })), splitModeOf);
   const targetByKey = new Map(targets.map((t) => [t.key, t]));
+  const rows: Record<string, unknown>[] = [];
+  function collectProposal(p: typeof proposals[number], channel: string, details: object) {
+    const direction = p.target === null || p.current === null ? null : p.target > p.current ? "INCREASE" : p.target < p.current ? "DECREASE" : "NONE";
+    rows.push({ pool_id: p.poolId, channel, current_quantity: p.current, target_quantity: p.target,
+      direction, status: p.status, reason_code: p.reasonCode, reason: p.reason, details });
+  }
   for (const p of proposals) {
     const mine = listingPools.filter((l) => l.components.some((c) => c.productId === p.productId));
     const details = mine.map((l) => ({ key: l.key, itemIds: l.itemIds, announced: l.announced, target: targetByKey.get(l.key)?.target ?? null, reasonCode: targetByKey.get(l.key)?.reasonCode ?? null, components: l.components }));
@@ -399,21 +413,7 @@ async function execute(sql: Sql, runId: string, correlationId: string, opts: Sha
         details: { listings: mine.map((l) => l.key) },
       });
     }
-    await sql.execute(
-      `INSERT INTO inventory_sync_proposals (run_id, pool_id, channel, current_quantity, target_quantity, direction, status, reason_code, reason, details)
-       VALUES ($1::uuid, $2::bigint, 'mercadolivre', $3::int, $4::int, $5::text, $6::text, $7::text, $8::text, $9::jsonb)`,
-      [
-        runId,
-        p.poolId,
-        p.current,
-        p.target,
-        p.target === null || p.current === null ? null : p.target > p.current ? "INCREASE" : p.target < p.current ? "DECREASE" : "NONE",
-        p.status,
-        p.reasonCode,
-        p.reason,
-        JSON.stringify({ listings: details }),
-      ],
-    );
+    collectProposal(p, "mercadolivre", { listings: details });
   }
 
   // Nuvemshop: tradução da cota (unidades físicas por produto) em quantidade por variante — vários anúncios/variantes
@@ -424,22 +424,18 @@ async function execute(sql: Sql, runId: string, correlationId: string, opts: Sha
     for (const p of nsProposals) {
       const mine = nsPools.filter((l) => l.components.some((c) => c.productId === p.productId));
       const details = mine.map((l) => ({ key: l.key, itemIds: l.itemIds, announced: l.announced, target: nsTargets.get(l.key)?.target ?? null, reasonCode: nsTargets.get(l.key)?.reasonCode ?? null, components: l.components }));
-      await sql.execute(
-        `INSERT INTO inventory_sync_proposals (run_id, pool_id, channel, current_quantity, target_quantity, direction, status, reason_code, reason, details)
-         VALUES ($1::uuid, $2::bigint, 'nuvemshop', $3::int, $4::int, $5::text, $6::text, $7::text, $8::text, $9::jsonb)`,
-        [
-          runId,
-          p.poolId,
-          p.current,
-          p.target,
-          p.target === null || p.current === null ? null : p.target > p.current ? "INCREASE" : p.target < p.current ? "DECREASE" : "NONE",
-          p.status,
-          p.reasonCode,
-          p.reason,
-          JSON.stringify({ listings: details, poolKey: p.poolKey, reliability: p.reliability, allowIncrease: p.allowIncrease, ruleType: p.ruleType, nuvemshopMode: nsMode }),
-        ],
-      );
+      collectProposal(p, "nuvemshop", { listings: details, poolKey: p.poolKey, reliability: p.reliability, allowIncrease: p.allowIncrease, ruleType: p.ruleType, nuvemshopMode: nsMode });
     }
+  }
+
+  // Uma ida ao banco por lote, mantendo os detalhes necessários ao sincronizador.
+  for (let i = 0; i < rows.length; i += 100) {
+    await sql.execute(
+      `INSERT INTO inventory_sync_proposals (run_id, pool_id, channel, current_quantity, target_quantity, direction, status, reason_code, reason, details)
+       SELECT $1::uuid, r.* FROM jsonb_to_recordset($2::jsonb) AS r(pool_id bigint, channel text, current_quantity int,
+         target_quantity int, direction text, status text, reason_code text, reason text, details jsonb)`,
+      [runId, JSON.stringify(rows.slice(i, i + 100))],
+    );
   }
 
   // Compromissos que exigem reconciliação (um alerta por pedido).

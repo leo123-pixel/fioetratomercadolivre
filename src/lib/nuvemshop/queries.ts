@@ -18,6 +18,8 @@ export const VARIANT_FILTERS = [
   "no_gtin",
   "stock_divergent",
   "stock_above",
+  "stock_zero",
+  "stock_blocked",
   "write_failed",
   "ads_stale",
   "stock_unknown",
@@ -64,6 +66,10 @@ export interface VariantRow {
   suggestionConfidence: string | null;
   duplicateSku: boolean;
   duplicateGtin: boolean;
+  stockReason: string | null;
+  stockReasonCode: string | null;
+  stockTarget: string | null;
+  stockEvaluatedAt: Date | null;
   adsQuantity: string | null;
   adsStatus: string | null;
   safeSellable: number | null;
@@ -82,6 +88,7 @@ const BASE = `
            (array_agg(s.confidence ORDER BY s.confidence = 'HIGH' DESC, s.id))[1] AS confidence
     FROM nuvemshop_variant_mappings s WHERE s.store_id = v.store_id AND s.variant_id = v.variant_id AND s.status = 'SUGGESTED') sg ON true
   LEFT JOIN products sp ON sp.id = sg.product_id
+  LEFT JOIN nuvemshop_sync_variants sv ON sv.store_id = v.store_id AND sv.variant_id = v.variant_id AND sv.kind = 'STOCK' AND sv.last_decision = 'BLOCKED'
   LEFT JOIN inventory_pools ip ON ip.product_id = cm.product_id AND ip.warehouse_code = $2
   LEFT JOIN inventory_channel_allocations na ON na.pool_id = ip.id AND na.channel = 'nuvemshop'
   LEFT JOIN LATERAL (SELECT j.status, j.updated_at FROM nuvemshop_write_jobs j WHERE j.store_id = v.store_id AND j.variant_id = v.variant_id
@@ -102,6 +109,8 @@ const FILTER_SQL: Record<VariantFilter, string> = {
   no_gtin: `v.sync_status = 'ACTIVE' AND v.gtin IS NULL`,
   stock_divergent: `v.sync_status = 'ACTIVE' AND cm.status = 'CONFIRMED' AND v.stock_management AND v.stock IS NOT NULL AND ip.ads_status = 'KNOWN' AND v.stock <> floor(ip.ads_quantity)::int`,
   // Alertas do painel. Mais unidades na loja do que a ADS tem: risco de vender sem ter (incidente IGORA, 27/11/2026).
+  stock_blocked: `v.sync_status = 'ACTIVE' AND sv.variant_id IS NOT NULL`,
+  stock_zero: `v.sync_status = 'ACTIVE' AND cm.status = 'CONFIRMED' AND v.stock_management AND v.stock = 0 AND ip.ads_status = 'KNOWN' AND ip.ads_quantity >= 1`,
   stock_above: `v.sync_status = 'ACTIVE' AND cm.status = 'CONFIRMED' AND v.stock_management AND v.stock IS NOT NULL AND ip.ads_status = 'KNOWN' AND v.stock > GREATEST(floor(ip.ads_quantity), 0)::int`,
   // Última gravação (estoque ou preço) da variante falhou nas últimas 24 h ou ficou com resultado incerto.
   write_failed: `v.sync_status = 'ACTIVE' AND (wj.status IN ('UNCERTAIN', 'REQUIRES_RECONCILIATION') OR (wj.status = 'FAILED' AND wj.updated_at > now() - interval '24 hours'))`,
@@ -112,6 +121,7 @@ const FILTER_SQL: Record<VariantFilter, string> = {
 };
 
 const SELECT = `
+  sv.last_reason AS "stockReason", sv.last_reason_code AS "stockReasonCode", sv.last_target AS "stockTarget", sv.evaluated_at AS "stockEvaluatedAt",
   v.variant_id::text AS "variantId", v.product_id::text AS "productId", p.name AS "productName", v.option_values AS "optionValues", v.sku, v.barcode, v.gtin,
   v.price::text AS price, v.promotional_price::text AS "promotionalPrice", v.stock_management AS "stockManagement", v.stock,
   v.has_inventory_levels AS "hasInventoryLevels", p.visibility, v.visible, p.is_kit AS "isKit", v.sync_status AS "syncStatus",

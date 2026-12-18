@@ -563,9 +563,11 @@ describe("Inventory Core — falhas, concorrência, snapshots e transferências"
     await run();
     // Simula uma instância que morreu segurando o lease (já vencido).
     await sql().execute(`INSERT INTO worker_leases (name, owner, lease_until) VALUES ('inventory-shadow', 'morta', now() - interval '1 minute') ON CONFLICT (name) DO UPDATE SET owner = 'morta', lease_until = now() - interval '1 minute'`);
-    await sql().execute(`INSERT INTO inventory_reconciliation_runs (source, requested_by, correlation_id) VALUES ('ADS_CACHE', 'morta', 'x')`);
+    await sql().execute(`INSERT INTO inventory_reconciliation_runs (source, requested_by, correlation_id, started_at) VALUES ('ADS_CACHE', 'morta', 'x', now() - interval '15 minutes')`);
     const r = await run();
     expect(r.status).toBe("COMPLETED");
+    expect(await sql().query(`SELECT status, finished_at IS NOT NULL AS finished FROM inventory_reconciliation_runs WHERE requested_by = 'morta'`))
+      .toEqual([{ status: "FAILED", finished: true }]);
     expect(await reservations(p)).toHaveLength(1);
   });
 
