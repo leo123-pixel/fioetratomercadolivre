@@ -35,8 +35,8 @@ export interface StockMockState {
   /** Simula a ADS desligada sem responder: a requisição só termina quando o cliente desiste (timeout). */
   adsHang?: boolean;
   tags: string[];
-  /** Simula o desligamento do multiget: GET /items?ids= responde 403 "Resource deprecated". */
-  multigetDeprecated?: boolean;
+  /** Simula o desligamento do multiget: GET /items?ids= responde 403 "Resource deprecated" ou 410 sem mensagem. */
+  multigetDeprecated?: 403 | 410;
 }
 
 function json(body: unknown, status = 200, headers: Record<string, string> = {}) {
@@ -140,6 +140,7 @@ export function mockStock(init: Partial<StockMockState> = {}) {
       return json({ seller_id: SELLER, results: all.slice(offset, offset + limit), paging: { total: all.length, offset, limit } });
     }
     if (method === "GET" && path === "/items" && url.searchParams.get("ids") && state.multigetDeprecated) {
+      if (state.multigetDeprecated === 410) return json({}, 410);
       return json({ message: "Resource deprecated - client no longer allowed to consume this resource", error: "forbidden", status: 403 }, 403);
     }
     if (method === "GET" && path === "/items" && url.searchParams.get("ids")) {

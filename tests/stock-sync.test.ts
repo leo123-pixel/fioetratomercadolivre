@@ -348,9 +348,9 @@ describe("modelos de estoque", () => {
     expect(m.puts()).toEqual([expect.objectContaining({ path: "/items/MLB1", body: { available_quantity: 8 } })]);
   });
 
-  it("15b. multiget desligado pelo ML (403 Resource deprecated): lê anúncio por anúncio e o fluxo segue", async () => {
+  it.each([403, 410] as const)("15b. multiget desligado pelo ML (HTTP %i): lê anúncio por anúncio e o fluxo segue", async (status) => {
     const m = await setup([item("MLB1", { available_quantity: 25 }), item("MLB2", { available_quantity: 3 })], [{ produtoId: 100, estoque: 8 }]);
-    m.state.multigetDeprecated = true;
+    m.state.multigetDeprecated = status;
     try {
       const p = await product(100);
       await discover();
@@ -360,7 +360,7 @@ describe("modelos de estoque", () => {
       const out = await approve([prop.id]);
       expect(out.jobs[0].status).toBe("SUCCEEDED");
       expect(m.state.calls.some((c) => c.method === "GET" && c.path.startsWith("/items/MLB1"))).toBe(true);
-      // Depois do primeiro 403, não insiste no multiget.
+      // Depois da primeira recusa, não insiste no multiget.
       expect(m.state.calls.filter((c) => c.method === "GET" && c.path.startsWith("/items?")).length).toBe(1);
     } finally {
       resetMultigetFallback();

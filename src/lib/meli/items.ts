@@ -4,15 +4,16 @@ import { withReadRetry } from "../marketplace/errors";
 
 /**
  * Leitura de vários anúncios. Usa o multiget (GET /items?ids=) enquanto o Mercado Livre aceitar; quando ele responde
- * 403 "Resource deprecated - client no longer allowed to consume this resource" (desligamento gradual do recurso),
- * passa a ler um anúncio por vez (GET /items/{id}) e mantém o formato do multiget: [{ code, body }].
+ * 403 "Resource deprecated - client no longer allowed to consume this resource" (desligamento gradual do recurso) ou
+ * 410 Gone (desde 22/12/2026, sem mensagem no corpo), passa a ler um anúncio por vez (GET /items/{id}) e mantém o formato do multiget: [{ code, body }].
  */
 const FALLBACK_TTL_MS = 60 * 60 * 1000;
 const PARALLEL = 5;
 let multigetBlockedUntil = 0;
 
 export function isDeprecatedResource(err: unknown): boolean {
-  return err instanceof MeliHttpError && err.status === 403 && /deprecated|no longer allowed/i.test(err.message);
+  if (!(err instanceof MeliHttpError)) return false;
+  return err.status === 410 || (err.status === 403 && /deprecated|no longer allowed/i.test(err.message));
 }
 
 /** Só para testes. */
